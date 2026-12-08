@@ -165,6 +165,27 @@ exit code.
 
 ## Install
 
+### Quick install (Linux)
+
+```console
+$ curl -fsSL https://igor-couto.github.io/kill-port/install.sh | sh
+```
+
+The script resolves the latest release, downloads the static archive for your
+architecture, verifies `SHA256SUMS` against the killport release key, and
+installs the binary, man page, and shell completions under `~/.local` (or
+`/usr/local` when run as root). Pass `--version X.Y.Z` and `--prefix DIR` to
+override, or `--dry-run` to download and verify without installing:
+
+```console
+$ curl -fsSL https://igor-couto.github.io/kill-port/install.sh | sh -s -- --version 0.2.0
+$ curl -fsSL https://igor-couto.github.io/kill-port/install.sh | sh -s -- --dry-run
+```
+
+`gpg` is required because verification is mandatory. macOS is not supported.
+The script also lives in [`scripts/install.sh`](scripts/install.sh) if you want
+to read it before running.
+
 ### Prebuilt binaries
 
 [Releases](https://github.com/igor-couto/kill-port/releases) ship ready-to-run

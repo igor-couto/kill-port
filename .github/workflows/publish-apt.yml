@@ -271,6 +271,12 @@ jobs:
             --package "$PACKAGE" \
             --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY##*/}"
 
+          # Serve the installer next to the repository. Older tags predate it,
+          # so only copy when the checked-out ref contains it.
+          if [ -f scripts/install.sh ]; then
+            install -m 0755 scripts/install.sh "${GITHUB_WORKSPACE}/_site/install.sh"
+          fi
+
       - name: Verify the repository with a real apt client
         shell: bash
         run: |
