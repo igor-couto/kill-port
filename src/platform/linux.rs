@@ -17,9 +17,17 @@ struct SocketEntry {
     address: SocketAddr,
 }
 
-pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
-    let mut sockets = read_sockets("/proc/net/tcp", false, port)?;
-    match read_sockets("/proc/net/tcp6", true, port) {
+pub fn listeners(ports: &BTreeSet<u16>) -> io::Result<Vec<Listener>> {
+    collect(Some(ports), true)
+}
+
+pub fn all_listeners() -> io::Result<Vec<Listener>> {
+    collect(None, false)
+}
+
+fn collect(ports: Option<&BTreeSet<u16>>, fail_closed: bool) -> io::Result<Vec<Listener>> {
+    let mut sockets = read_sockets("/proc/net/tcp", false, ports)?;
+    match read_sockets("/proc/net/tcp6", true, ports) {
         Ok(mut ipv6) => sockets.append(&mut ipv6),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -77,19 +85,20 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
 
     // A socket can be visible in /proc/net while its owning process is hidden
     // (for example, a port held by another user without elevated privileges).
-    // Fail closed instead of reporting that the port is free.
-    let still_present = current_inodes(port)?;
-    if still_present
-        .iter()
-        .any(|inode| !matched_inodes.contains(inode))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "TCP port {port} is in use, but its owning process cannot be inspected; \
-                 try running with elevated privileges"
-            ),
-        ));
+    // When the caller is about to terminate the owners, fail closed instead of
+    // reporting that the port is free. Listing every listener is best effort.
+    if fail_closed {
+        let still_present = current_inodes(ports)?;
+        if still_present
+            .iter()
+            .any(|inode| !matched_inodes.contains(inode))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a requested TCP port is in use, but its owning process cannot be inspected; \
+                 try running with elevated privileges",
+            ));
+        }
     }
 
     let mut listeners: Vec<Listener> = addresses_by_pid
@@ -104,18 +113,22 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
     Ok(listeners)
 }
 
-fn read_sockets(path: &str, ipv6: bool, port: u16) -> io::Result<Vec<SocketEntry>> {
+fn read_sockets(
+    path: &str,
+    ipv6: bool,
+    ports: Option<&BTreeSet<u16>>,
+) -> io::Result<Vec<SocketEntry>> {
     let contents = fs::read_to_string(path)
         .map_err(|error| io::Error::new(error.kind(), format!("could not read {path}: {error}")))?;
 
     Ok(contents
         .lines()
         .skip(1)
-        .filter_map(|line| parse_socket_line(line, ipv6, port))
+        .filter_map(|line| parse_socket_line(line, ipv6, ports))
         .collect())
 }
 
-fn parse_socket_line(line: &str, ipv6: bool, port: u16) -> Option<SocketEntry> {
+fn parse_socket_line(line: &str, ipv6: bool, ports: Option<&BTreeSet<u16>>) -> Option<SocketEntry> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     if fields.len() < 10 || fields[3] != "0A" {
         return None;
@@ -123,8 +136,10 @@ fn parse_socket_line(line: &str, ipv6: bool, port: u16) -> Option<SocketEntry> {
 
     let (address_hex, port_hex) = fields[1].rsplit_once(':')?;
     let local_port = u16::from_str_radix(port_hex, 16).ok()?;
-    if local_port != port {
-        return None;
+    if let Some(ports) = ports {
+        if !ports.contains(&local_port) {
+            return None;
+        }
     }
 
     let address = if ipv6 {
@@ -132,11 +147,11 @@ fn parse_socket_line(line: &str, ipv6: bool, port: u16) -> Option<SocketEntry> {
         for word in bytes.chunks_exact_mut(4) {
             word.reverse();
         }
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(bytes), port, 0, 0))
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(bytes), local_port, 0, 0))
     } else {
         let mut bytes = decode_hex::<4>(address_hex)?;
         bytes.reverse();
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(bytes), port))
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(bytes), local_port))
     };
 
     let inode = fields[9].parse::<u64>().ok()?;
@@ -168,10 +183,10 @@ fn socket_inode(path: &Path) -> Option<u64> {
         .ok()
 }
 
-fn current_inodes(port: u16) -> io::Result<BTreeSet<u64>> {
+fn current_inodes(ports: Option<&BTreeSet<u16>>) -> io::Result<BTreeSet<u64>> {
     let mut inodes = BTreeSet::new();
     for (path, ipv6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
-        match read_sockets(path, ipv6, port) {
+        match read_sockets(path, ipv6, ports) {
             Ok(sockets) => inodes.extend(sockets.into_iter().map(|socket| socket.inode)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -232,6 +247,10 @@ mod tests {
 
     const TCP_HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
+    fn ports(values: &[u16]) -> BTreeSet<u16> {
+        values.iter().copied().collect()
+    }
+
     fn tcp_line(local: &str, state: &str, inode: &str) -> String {
         format!(
             "   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000     0        0 {inode} 1 0000000000000000 100 0 0 10 0\n"
@@ -241,7 +260,8 @@ mod tests {
     #[test]
     fn parses_ipv4_listener() {
         let line = tcp_line("0100007F:1F90", "0A", "12345");
-        let entry = parse_socket_line(&line, false, 8080).expect("socket should parse");
+        let entry =
+            parse_socket_line(&line, false, Some(&ports(&[8080]))).expect("socket should parse");
         assert_eq!(entry.inode, 12345);
         assert_eq!(entry.address, "127.0.0.1:8080".parse().unwrap());
     }
@@ -249,14 +269,16 @@ mod tests {
     #[test]
     fn parses_wildcard_ipv4_listener() {
         let line = tcp_line("00000000:0050", "0A", "7");
-        let entry = parse_socket_line(&line, false, 80).expect("socket should parse");
+        let entry =
+            parse_socket_line(&line, false, Some(&ports(&[80]))).expect("socket should parse");
         assert_eq!(entry.address, "0.0.0.0:80".parse().unwrap());
     }
 
     #[test]
     fn parses_ipv6_loopback_listener() {
         let line = tcp_line("00000000000000000000000001000000:1F90", "0A", "99");
-        let entry = parse_socket_line(&line, true, 8080).expect("socket should parse");
+        let entry =
+            parse_socket_line(&line, true, Some(&ports(&[8080]))).expect("socket should parse");
         assert_eq!(entry.address, "[::1]:8080".parse().unwrap());
     }
 
@@ -264,18 +286,25 @@ mod tests {
     fn ignores_non_listeners_and_other_ports() {
         let established = tcp_line("0100007F:1F90", "01", "1");
         let other_port = tcp_line("0100007F:0050", "0A", "2");
-        assert!(parse_socket_line(&established, false, 8080).is_none());
-        assert!(parse_socket_line(&other_port, false, 8080).is_none());
+        assert!(parse_socket_line(&established, false, Some(&ports(&[8080]))).is_none());
+        assert!(parse_socket_line(&other_port, false, Some(&ports(&[8080]))).is_none());
+    }
+
+    #[test]
+    fn accepts_any_port_without_a_filter() {
+        let line = tcp_line("0100007F:1F90", "0A", "1");
+        let entry = parse_socket_line(&line, false, None).expect("socket should parse");
+        assert_eq!(entry.address, "127.0.0.1:8080".parse().unwrap());
     }
 
     #[test]
     fn skips_malformed_lines() {
-        assert!(parse_socket_line("", false, 8080).is_none());
-        assert!(parse_socket_line("not a proc line", false, 8080).is_none());
+        assert!(parse_socket_line("", false, None).is_none());
+        assert!(parse_socket_line("not a proc line", false, None).is_none());
         let bad_hex = tcp_line("ZZZZZZZZ:1F90", "0A", "1");
-        assert!(parse_socket_line(&bad_hex, false, 8080).is_none());
+        assert!(parse_socket_line(&bad_hex, false, None).is_none());
         let zero_inode = tcp_line("0100007F:1F90", "0A", "0");
-        assert!(parse_socket_line(&zero_inode, false, 8080).is_none());
+        assert!(parse_socket_line(&zero_inode, false, None).is_none());
     }
 
     #[test]
@@ -289,10 +318,25 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("killport-proc-test-{}-{}", std::process::id(), 1));
         fs::write(&path, contents).unwrap();
-        let sockets = read_sockets(path.to_str().unwrap(), false, 8080).unwrap();
+        let sockets = read_sockets(path.to_str().unwrap(), false, Some(&ports(&[8080]))).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(sockets.len(), 1);
         assert_eq!(sockets[0].inode, 11);
+    }
+
+    #[test]
+    fn reads_every_port_without_a_filter() {
+        let contents = format!(
+            "{TCP_HEADER}{}{}",
+            tcp_line("0100007F:1F90", "0A", "11"),
+            tcp_line("0100007F:0050", "0A", "22"),
+        );
+        let path =
+            std::env::temp_dir().join(format!("killport-proc-test-{}-{}", std::process::id(), 2));
+        fs::write(&path, contents).unwrap();
+        let sockets = read_sockets(path.to_str().unwrap(), false, None).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(sockets.len(), 2);
     }
 
     #[test]

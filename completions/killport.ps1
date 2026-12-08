@@ -10,6 +10,10 @@ Register-ArgumentCompleter -Native -CommandName killport -ScriptBlock {
     $options = @(
         '-n',
         '--dry-run',
+        '--json',
+        '--list',
+        '-q',
+        '--quiet',
         '--timeout',
         '-h',
         '--help',

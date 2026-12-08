@@ -9,7 +9,7 @@ _killport() {
     fi
 
     if [[ "${current}" == -* ]]; then
-        COMPREPLY=($(compgen -W "-n --dry-run --timeout -h --help -V --version" -- "${current}"))
+        COMPREPLY=($(compgen -W "-n --dry-run --json --list -q --quiet --timeout -h --help -V --version" -- "${current}"))
     fi
 }
 

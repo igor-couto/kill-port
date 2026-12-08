@@ -7,21 +7,22 @@
 
 pub(crate) const NAME: &str = env!("CARGO_PKG_NAME");
 
-pub(crate) const TAGLINE: &str = "Free a TCP port by terminating the processes listening on it.";
+pub(crate) const TAGLINE: &str = "Free TCP ports by terminating the processes listening on them.";
 
-pub(crate) const PORT: &str = "<PORT>";
-pub(crate) const PORT_HELP: &str = "TCP port to free (1-65535)";
+pub(crate) const PORT: &str = "<PORT>...";
+pub(crate) const PORT_HELP: &str = "TCP port or range to free (1-65535)";
 
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 5;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 3_600;
 
-pub(crate) const NOTES: &str = "Linux sends SIGTERM first and escalates to SIGKILL after the \
-timeout. Windows terminates matching processes immediately. Only TCP listener sockets are \
-considered.";
+pub(crate) const NOTES: &str = "Ports may be given as separate arguments, as ranges such as \
+3000-3010, or as comma-separated lists. Linux sends SIGTERM first and escalates to SIGKILL \
+after the timeout. Windows terminates matching processes immediately. Only TCP listener \
+sockets are considered.";
 
 pub(crate) const EXIT_CODES: &[(u8, &str)] = &[
-    (0, "The port is free"),
-    (1, "The port could not be freed"),
+    (0, "Every requested port is free"),
+    (1, "A requested port could not be freed"),
     (2, "Invalid command-line usage"),
 ];
 
@@ -30,6 +31,9 @@ const HELP_WIDTH: usize = 80;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlagId {
     DryRun,
+    Json,
+    List,
+    Quiet,
     Timeout,
     Help,
     Version,
@@ -66,6 +70,27 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "dry-run",
         value: None,
         help: "List matching processes without terminating them",
+    },
+    FlagSpec {
+        id: FlagId::Json,
+        short: None,
+        long: "json",
+        value: None,
+        help: "Print machine-readable JSON instead of the text output",
+    },
+    FlagSpec {
+        id: FlagId::List,
+        short: None,
+        long: "list",
+        value: None,
+        help: "List every process listening on a TCP port and exit",
+    },
+    FlagSpec {
+        id: FlagId::Quiet,
+        short: Some('q'),
+        long: "quiet",
+        value: None,
+        help: "Print nothing on success; errors still go to standard error",
     },
     FlagSpec {
         id: FlagId::Timeout,

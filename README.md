@@ -2,14 +2,14 @@
 
 [![CI](https://github.com/igor-couto/kill-port/actions/workflows/ci.yml/badge.svg)](https://github.com/igor-couto/kill-port/actions/workflows/ci.yml)
 
-A small command-line tool that frees a TCP port by finding and terminating the
-processes listening on it. It runs on Linux and Windows and has no runtime
-dependencies or third-party Rust crates.
+A small command-line tool that frees one or more TCP ports by finding and
+terminating the processes listening on them. It runs on Linux and Windows and
+has no runtime dependencies or third-party Rust crates.
 
 ## Usage
 
 ```text
-killport [OPTIONS] <PORT>
+killport [OPTIONS] <PORT>...
 ```
 
 ```console
@@ -21,9 +21,23 @@ Stopping PID 12345 (node)... ok
 Port 3000 is now free.
 ```
 
-Only TCP sockets in the listening state are considered. If the port has no
-listener, the command exits successfully and prints `Port 3000 is already
-free.`, which makes it safe to use in scripts.
+Only TCP sockets in the listening state are considered. Ports with no listener
+are reported as already free, and a run where every requested port is free
+exits successfully, which makes it safe to use in scripts.
+
+### Free several ports
+
+Pass several ports as separate arguments, as a range, or as a comma-separated
+list:
+
+```console
+$ killport 3000 5173 8080
+$ killport 3000-3010
+$ killport 3000,5173
+```
+
+Duplicate ports are removed, so `killport 3000 3000-3001` is the same as
+`killport 3000 3001`.
 
 ### Preview what would be killed
 
@@ -35,10 +49,65 @@ Found 1 process listening on TCP port 3000:
 Dry run: no processes were terminated.
 ```
 
+### List what is listening
+
+```console
+$ killport --list
+  PID 12345  node  (127.0.0.1:3000, [::1]:3000)
+```
+
+`--list` prints one line per process and never terminates anything. Listing is
+best effort: listeners whose owning process cannot be inspected are omitted.
+
+### Machine-readable output
+
+```console
+$ killport --json --dry-run 3000
+{
+  "schema_version": 1,
+  "mode": "dry_run",
+  "requested_ports": [
+    3000
+  ],
+  "listeners": [
+    {
+      "pid": 12345,
+      "process": "node",
+      "addresses": [
+        "127.0.0.1:3000"
+      ]
+    }
+  ],
+  "stops": [],
+  "free_ports": [],
+  "busy_ports": [
+    3000
+  ],
+  "replaced_ports": [],
+  "error": null
+}
+```
+
+`--json` works for kill, dry-run, and list mode and always prints exactly one
+JSON document.
+
+### Quiet mode
+
+```console
+$ killport --quiet 3000
+```
+
+Nothing is printed on success; errors still go to standard error. `--quiet`
+cannot be combined with `--json` or `--list`. `--list` also rejects port
+arguments, `--dry-run`, and `--timeout`, because it never terminates anything.
+
 ### Other options
 
 ```text
 -n, --dry-run         List matching processes without terminating them
+    --json            Print machine-readable JSON instead of the text output
+    --list            List every process listening on a TCP port and exit
+-q, --quiet           Print nothing on success; errors still go to standard error
     --timeout <SECS>  Seconds to wait for the port to close before forcing an exit
                       (0-3600) [default: 5]
 -h, --help            Print help
@@ -47,8 +116,9 @@ Dry run: no processes were terminated.
 
 ## Behavior
 
-- Finds every process that owns a listening TCP socket on the requested port,
-  including IPv4 and IPv6 listeners.
+- Finds every process that owns a listening TCP socket on any requested port,
+  including IPv4 and IPv6 listeners and processes that listen on several of the
+  requested ports at once.
 - On Linux, reads `/proc/net/tcp*` and maps socket inodes to processes through
   `/proc/<pid>/fd`. It sends `SIGTERM` first and escalates to `SIGKILL` after
   `--timeout` if the port is still held.
@@ -57,11 +127,12 @@ Dry run: no processes were terminated.
 - If processes share a port (for example with `SO_REUSEPORT`), all of them are
   stopped.
 - The current process and Windows system processes (PID 0-4) are never
-  terminated. If a process binds the port during shutdown, it is left alone and
-  the command reports failure.
+  terminated. If a process binds a requested port during shutdown, it is left
+  alone and the command reports failure for that port.
 - Linux hides file descriptors of other users' processes unless you have
-  elevated privileges. If the port is in use but the owner cannot be inspected,
-  the command fails rather than claiming the port is free.
+  elevated privileges. If a requested port is in use but the owner cannot be
+  inspected, the command fails rather than claiming the port is free. `--list`
+  is best effort instead and omits what it cannot see.
 
 ## Install
 
@@ -214,8 +285,8 @@ publishing pipeline works.
 
 | Code | Meaning |
 | ---: | --- |
-| `0` | The port is free, or a dry run completed successfully |
-| `1` | Discovery failed or the port could not be freed |
+| `0` | Every requested port is free, a dry run completed, or `--list` completed |
+| `1` | Discovery failed or a requested port could not be freed |
 | `2` | Invalid command-line usage |
 
 ## Development

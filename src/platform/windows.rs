@@ -71,16 +71,24 @@ impl Drop for OwnedHandle {
     }
 }
 
-pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
+pub fn listeners(ports: &BTreeSet<u16>) -> io::Result<Vec<Listener>> {
+    collect(Some(ports))
+}
+
+pub fn all_listeners() -> io::Result<Vec<Listener>> {
+    collect(None)
+}
+
+fn collect(ports: Option<&BTreeSet<u16>>) -> io::Result<Vec<Listener>> {
     let ipv4 = query_table(AF_INET)?;
-    let ipv4_rows = parse_ipv4_table(&ipv4, port)?;
+    let ipv4_rows = parse_ipv4_table(&ipv4, ports)?;
 
     let ipv6 = match query_table(AF_INET6) {
         Ok(table) => table,
         Err(error) if error.raw_os_error() == Some(ERROR_NOT_SUPPORTED as i32) => Vec::new(),
         Err(error) => return Err(error),
     };
-    let ipv6_rows = parse_ipv6_table(&ipv6, port)?;
+    let ipv6_rows = parse_ipv6_table(&ipv6, ports)?;
 
     let mut addresses_by_pid: BTreeMap<u32, BTreeSet<SocketAddr>> = BTreeMap::new();
     for (pid, address) in ipv4_rows.into_iter().chain(ipv6_rows) {
@@ -163,15 +171,20 @@ fn query_table(address_family: u32) -> io::Result<Vec<u8>> {
     ))
 }
 
-fn parse_ipv4_table(table: &[u8], port: u16) -> io::Result<Vec<(u32, SocketAddr)>> {
+fn parse_ipv4_table(
+    table: &[u8],
+    ports: Option<&BTreeSet<u16>>,
+) -> io::Result<Vec<(u32, SocketAddr)>> {
     let count = row_count(table, IPV4_ROW_SIZE)?;
     let mut rows = Vec::with_capacity(count);
 
     for index in 0..count {
         let row = &table[4 + index * IPV4_ROW_SIZE..4 + (index + 1) * IPV4_ROW_SIZE];
         let local_port = u16::from_be_bytes([row[8], row[9]]);
-        if local_port != port {
-            continue;
+        if let Some(ports) = ports {
+            if !ports.contains(&local_port) {
+                continue;
+            }
         }
 
         let address = Ipv4Addr::new(row[4], row[5], row[6], row[7]);
@@ -182,15 +195,20 @@ fn parse_ipv4_table(table: &[u8], port: u16) -> io::Result<Vec<(u32, SocketAddr)
     Ok(rows)
 }
 
-fn parse_ipv6_table(table: &[u8], port: u16) -> io::Result<Vec<(u32, SocketAddr)>> {
+fn parse_ipv6_table(
+    table: &[u8],
+    ports: Option<&BTreeSet<u16>>,
+) -> io::Result<Vec<(u32, SocketAddr)>> {
     let count = row_count(table, IPV6_ROW_SIZE)?;
     let mut rows = Vec::with_capacity(count);
 
     for index in 0..count {
         let row = &table[4 + index * IPV6_ROW_SIZE..4 + (index + 1) * IPV6_ROW_SIZE];
         let local_port = u16::from_be_bytes([row[20], row[21]]);
-        if local_port != port {
-            continue;
+        if let Some(ports) = ports {
+            if !ports.contains(&local_port) {
+                continue;
+            }
         }
 
         let address = Ipv6Addr::from(
@@ -296,6 +314,10 @@ pub fn force_terminate(pid: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn ports(values: &[u16]) -> BTreeSet<u16> {
+        values.iter().copied().collect()
+    }
+
     fn ipv4_table(rows: &[(Ipv4Addr, u16, u32)]) -> Vec<u8> {
         let mut table = Vec::with_capacity(4 + rows.len() * IPV4_ROW_SIZE);
         table.extend((rows.len() as u32).to_ne_bytes());
@@ -337,7 +359,8 @@ mod tests {
             (Ipv4Addr::UNSPECIFIED, 80, 4321),
             (Ipv4Addr::new(192, 168, 1, 10), 8080, 99),
         ]);
-        let rows = parse_ipv4_table(&table, 8080).unwrap();
+        let selected = ports(&[8080]);
+        let rows = parse_ipv4_table(&table, Some(&selected)).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], (1234, "127.0.0.1:8080".parse().unwrap()));
         assert_eq!(rows[1], (99, "192.168.1.10:8080".parse().unwrap()));
@@ -346,24 +369,37 @@ mod tests {
     #[test]
     fn parses_ipv6_listener_table() {
         let table = ipv6_table(&[(Ipv6Addr::LOCALHOST, 8080, 1234)]);
-        let rows = parse_ipv6_table(&table, 8080).unwrap();
+        let selected = ports(&[8080]);
+        let rows = parse_ipv6_table(&table, Some(&selected)).unwrap();
         assert_eq!(rows, vec![(1234, "[::1]:8080".parse().unwrap())]);
     }
 
     #[test]
     fn filters_other_ports() {
+        let selected = ports(&[8080]);
         let ipv4 = ipv4_table(&[(Ipv4Addr::LOCALHOST, 80, 1234)]);
-        assert!(parse_ipv4_table(&ipv4, 8080).unwrap().is_empty());
+        assert!(parse_ipv4_table(&ipv4, Some(&selected)).unwrap().is_empty());
 
         let ipv6 = ipv6_table(&[(Ipv6Addr::LOCALHOST, 80, 1234)]);
-        assert!(parse_ipv6_table(&ipv6, 8080).unwrap().is_empty());
+        assert!(parse_ipv6_table(&ipv6, Some(&selected)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn accepts_every_port_without_a_filter() {
+        let table = ipv4_table(&[
+            (Ipv4Addr::LOCALHOST, 8080, 1234),
+            (Ipv4Addr::LOCALHOST, 80, 4321),
+        ]);
+        let rows = parse_ipv4_table(&table, None).unwrap();
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]
     fn rejects_truncated_tables() {
+        let selected = ports(&[8080]);
         let table = ipv4_table(&[(Ipv4Addr::LOCALHOST, 8080, 1234)]);
-        assert!(parse_ipv4_table(&table[..10], 8080).is_err());
-        assert!(parse_ipv4_table(&[], 8080).is_err());
+        assert!(parse_ipv4_table(&table[..10], Some(&selected)).is_err());
+        assert!(parse_ipv4_table(&[], Some(&selected)).is_err());
     }
 
     #[test]

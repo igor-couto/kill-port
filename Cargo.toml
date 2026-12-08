@@ -3,7 +3,7 @@ name = "killport"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Free a TCP port by terminating the processes listening on it"
+description = "Free TCP ports by terminating the processes listening on them"
 license = "MIT"
 readme = "README.md"
 
