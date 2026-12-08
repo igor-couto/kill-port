@@ -296,6 +296,12 @@ jobs:
           # an elevated "winget settings"; GitHub-hosted runners are elevated.
           & winget settings --enable LocalManifestFiles 2>&1 | Out-Host
 
+          # The Microsoft Store source wants a market/region and turns an
+          # unattended install into an agreement failure on runners without one.
+          # The smoke test installs a local manifest, so the source is not
+          # needed; removing it when present keeps the run non-interactive.
+          & winget source remove msstore --disable-interactivity 2>&1 | Out-Host
+
           Write-Host '=== winget install --manifest ==='
           $installArguments = @(
             'install', '--manifest', $env:MANIFEST_DIR,
