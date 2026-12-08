@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Template for the killport Chocolatey package.
+
+  This file is NOT packed as-is. .github/workflows/publish-chocolatey.yml (and
+  packaging/chocolatey/tests/Test-Package.ps1) replace the double-underscore
+  placeholders below before running `choco pack`: the release version (without
+  the leading "v") in the version element and releaseNotes URL, the SHA256 of
+  killport-<version>-windows-x86_64.zip and the SHA256 of
+  killport-<version>-windows-aarch64.zip in tools/chocolateyInstall.ps1.
+
+  CPMR0019 (Nuspec Contains Templated Values) means a package must never be
+  pushed with a placeholder left in it; the workflow fails if any remains.
+-->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>killport</id>
+    <version>__VERSION__</version>
+    <title>killport CLI</title>
+    <authors>Igor Couto</authors>
+    <owners>Igor Couto</owners>
+    <projectUrl>https://github.com/igor-couto/kill-port</projectUrl>
+    <projectSourceUrl>https://github.com/igor-couto/kill-port/tree/main/src</projectSourceUrl>
+    <packageSourceUrl>https://github.com/igor-couto/kill-port/tree/main/packaging/chocolatey</packageSourceUrl>
+    <docsUrl>https://github.com/igor-couto/kill-port/blob/main/README.md</docsUrl>
+    <licenseUrl>https://github.com/igor-couto/kill-port/blob/main/LICENSE</licenseUrl>
+    <copyright>Copyright (c) 2026 Igor Couto</copyright>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <summary>Free a TCP port by terminating the processes listening on it.</summary>
+    <description>killport is a small, zero-dependency command-line tool that frees a TCP port by finding the processes listening on it and terminating them. It is useful when a development server or a test run leaves a port occupied (for example after a crash) and the port needs to be available again without looking up the owning process by hand.
+
+Usage:
+
+    killport [OPTIONS] &lt;PORT&gt;
+
+Options:
+
+    -n, --dry-run         List matching processes without terminating them
+        --timeout &lt;SECS&gt;  Seconds to wait for the port to close before forcing an exit (0-3600) [default: 5]
+    -h, --help            Print help
+    -V, --version         Print version
+
+Example:
+
+    killport 3000
+
+Behaviour: only TCP sockets in the listening state are considered, and both IPv4 and IPv6 listeners are included. If nothing is listening on the port the command exits successfully, which makes it safe to use in scripts. On Windows the owning process is terminated immediately; on Linux SIGTERM is sent first and escalated to SIGKILL after --timeout. Processes that share a port are all stopped. The killport process itself and Windows system processes (PID 0-4) are never terminated.
+
+Elevation: terminating processes owned by another user requires an elevated terminal on Windows (or sudo on Linux).
+
+Exit codes: 0 means the port is free or a dry run completed; 1 means discovery failed or the port could not be freed; 2 means invalid command-line usage.
+
+This package installs the official prebuilt release executable for the machine architecture (x64 or ARM64) from the project's GitHub releases, verifies its SHA256 checksum, and adds `killport` to the PATH with a shim. The package does not embed or redistribute the executable: it is downloaded from the official release on install. killport is free and open source under the MIT license; this package does not install trial software and does not require a license purchase.</description>
+    <releaseNotes>Release notes and downloads: https://github.com/igor-couto/kill-port/releases/tag/v__VERSION__</releaseNotes>
+    <tags>killport port tcp process terminate cli devtools</tags>
+  </metadata>
+  <files>
+    <!-- Only the automation scripts are packaged; the executable is downloaded
+         from the official GitHub release by tools/chocolateyInstall.ps1. -->
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

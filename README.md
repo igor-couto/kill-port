@@ -89,6 +89,21 @@ $ sudo install -m 0755 killport /usr/local/bin/killport
 On Windows, extract the ZIP and copy `killport.exe` to a directory on your
 `PATH`.
 
+### Chocolatey (Windows)
+
+If you use [Chocolatey](https://chocolatey.org/), install from an elevated
+shell:
+
+```console
+$ choco install killport
+```
+
+### WinGet (Windows)
+
+```console
+$ winget install IgorCouto.killport
+```
+
 ### RPM packages
 
 Releases also include RPM packages for x86_64, aarch64, and riscv64:
@@ -97,7 +112,7 @@ Releases also include RPM packages for x86_64, aarch64, and riscv64:
 $ sudo rpm -U killport-0.1.0-1.x86_64.rpm
 ```
 
-### Debian and Ubuntu packages
+### Debian and Ubuntu packages (single .deb)
 
 Releases also include `.deb` packages for amd64, arm64, and riscv64:
 
@@ -105,7 +120,29 @@ Releases also include `.deb` packages for amd64, arm64, and riscv64:
 $ sudo apt install ./killport_0.1.0-1_amd64.deb
 ```
 
+### APT repository (Debian and Ubuntu)
+
+`killport` is also published to a signed APT repository, which keeps the package
+up to date through the normal `apt upgrade` flow. Add the repository once:
+
+```console
+$ sudo install -d -m 0755 /etc/apt/keyrings
+$ curl -fsSL https://igor-couto.github.io/kill-port/killport.gpg | \
+    sudo tee /etc/apt/keyrings/killport.gpg > /dev/null
+$ echo "deb [signed-by=/etc/apt/keyrings/killport.gpg] https://igor-couto.github.io/kill-port/ stable main" | \
+    sudo tee /etc/apt/sources.list.d/killport.list
+$ sudo apt update
+$ sudo apt install killport
+```
+
 ### Verifying a download
+
+Releases produced by the release workflow include a `SHA256SUMS` file covering
+all archives and packages:
+
+```console
+$ sha256sum -c SHA256SUMS
+```
 
 When release signing is configured, every asset has a detached ASCII-armored
 signature:
@@ -142,6 +179,11 @@ Copy-Item target\release\killport.exe $installDir
 Killing processes owned by another user requires `sudo` on Linux or an
 elevated terminal on Windows.
 
+The Chocolatey, WinGet, and APT listings are populated by the release
+automation. If a release is not listed in a registry yet, use the release
+archives above; see [docs/publishing.md](docs/publishing.md) for how the
+publishing pipeline works.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -162,6 +204,15 @@ The integration test spawns a helper process that owns a real TCP listener,
 then runs the CLI against it. The test suite therefore runs on both supported
 operating systems without any external tools. GitHub Actions runs the same
 checks on Ubuntu and Windows.
+
+## Releasing
+
+Pushing a tag whose name matches the current `Cargo.toml` version (`v0.1.0`
+for `0.1.0`) runs the release workflow. It builds every target, creates the
+GitHub Release with the archives, RPM/DEB packages, `SHA256SUMS` and GPG
+signatures, and then publishes the version to Chocolatey, WinGet, and the APT
+repository. Publishing is idempotent and can be re-run or backfilled from the
+Actions tab; see [docs/publishing.md](docs/publishing.md).
 
 ## License
 

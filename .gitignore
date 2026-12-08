@@ -1,1 +1,5 @@
 /target/
+
+# Python bytecode from the local packaging helpers/tests.
+__pycache__/
+*.pyc

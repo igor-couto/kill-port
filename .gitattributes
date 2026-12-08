@@ -1,0 +1,4 @@
+# Keep shell scripts LF so they run unchanged on Linux runners and containers.
+*.sh text eol=lf
+# PowerShell scripts are consumed by Windows PowerShell 5.1; CRLF is conventional.
+*.ps1 text eol=crlf

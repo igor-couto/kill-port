@@ -1,0 +1,405 @@
+name: Publish Chocolatey
+
+# Packages the Windows x64/ARM64 release assets as a Chocolatey package and
+# pushes it to the Chocolatey Community Repository (community.chocolatey.org).
+#
+# Trigger map:
+#   - release published: automatic, after the release job has published assets
+#   - workflow_call:     called by release.yml (same run, same tag)
+#   - workflow_dispatch: manual, for validation (dry_run=true by default) or to
+#                        backfill an already published release
+#
+# The template files under packaging/chocolatey are version-agnostic; the
+# release version and the SHA256 of the two Windows ZIPs are injected here.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.1.0 or v0.1.0. Empty = latest release."
+        required: false
+        type: string
+      dry_run:
+        description: "Build and validate only; do not push."
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        description: "Version, e.g. 0.1.0 or v0.1.0. Empty = latest release."
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Build and validate only; do not push."
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      CHOCO_API_KEY:
+        description: "Chocolatey Community Repository API key (https://community.chocolatey.org/account)."
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-chocolatey
+  cancel-in-progress: false
+
+env:
+  CHOCO_PUSH_SOURCE: https://push.chocolatey.org/
+  CHOCO_ODATA_ENDPOINT: https://community.chocolatey.org/api/v2
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  publish:
+    name: Package and publish
+    runs-on: windows-latest
+    env:
+      CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+      EVENT_NAME: ${{ github.event_name }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and mode
+        id: resolve
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $raw = ''
+          if ($env:EVENT_NAME -eq 'release') {
+            $raw = [string]$env:RELEASE_TAG
+          } else {
+            $raw = [string]$env:INPUT_VERSION
+          }
+
+          # Only the literal input value "true" means dry run. Release events and
+          # workflow_call runs with dry_run=false must publish.
+          $dryRun = ($env:INPUT_DRY_RUN -eq 'true')
+
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $raw = gh release view --json tagName --jq .tagName
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) {
+              throw 'Could not determine which release to package. Pass the version input, or publish a release first.'
+            }
+          }
+
+          $raw = $raw.Trim()
+          if ($raw -notmatch '^v?[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z.-]+)?$') {
+            throw "Unsupported release tag '$raw'. Expected a tag such as v1.2.3."
+          }
+
+          $tag = $raw
+          if ($tag -notmatch '^v') { $tag = 'v' + $tag }
+          $version = $tag.Substring(1)
+          $mode = if ($dryRun) { 'dry-run' } else { 'publish' }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "dry_run=$($dryRun.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Resolved release $tag (version $version); mode: $mode"
+
+      - name: Check packaging templates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'packaging/chocolatey/killport.nuspec',
+            'packaging/chocolatey/tools/chocolateyInstall.ps1',
+            'packaging/chocolatey/tools/chocolateyUninstall.ps1'
+          )
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_) })
+          if ($missing.Count -gt 0) {
+            throw "Packaging templates are missing from this ref: $($missing -join ', '). When backfilling a release whose tag predates packaging/chocolatey, run this workflow manually from the default branch (workflow_dispatch) instead of relying on the release event."
+          }
+
+      - name: Download Windows release assets
+        id: download
+        shell: pwsh
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = Join-Path $env:RUNNER_TEMP 'release-assets'
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+          gh release download $env:TAG --pattern 'killport-*-windows-x86_64.zip' --pattern 'killport-*-windows-aarch64.zip' --dir $releaseDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release download failed for release $($env:TAG)."
+          }
+
+          $x64 = @(Get-ChildItem -LiteralPath $releaseDir -Filter '*-windows-x86_64.zip')
+          $arm64 = @(Get-ChildItem -LiteralPath $releaseDir -Filter '*-windows-aarch64.zip')
+          if ($x64.Count -ne 1 -or $arm64.Count -ne 1) {
+            throw "Expected exactly one x64 and one ARM64 Windows ZIP in release $($env:TAG); found $($x64.Count) and $($arm64.Count)."
+          }
+
+          $x64Hash = (Get-FileHash -LiteralPath $x64[0].FullName -Algorithm SHA256).Hash
+          $arm64Hash = (Get-FileHash -LiteralPath $arm64[0].FullName -Algorithm SHA256).Hash
+          foreach ($hash in @($x64Hash, $arm64Hash)) {
+            if ($hash -notmatch '^[A-F0-9]{64}$') { throw "Unexpected SHA256 value '$hash'." }
+          }
+
+          "checksum_x64=$x64Hash" >> $env:GITHUB_OUTPUT
+          "checksum_arm64=$arm64Hash" >> $env:GITHUB_OUTPUT
+
+          Write-Host "$($x64[0].Name)  SHA256 $x64Hash"
+          Write-Host "$($arm64[0].Name)  SHA256 $arm64Hash"
+
+      - name: Render templates and pack package
+        id: build
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          CHECKSUM_X64: ${{ steps.download.outputs.checksum_x64 }}
+          CHECKSUM_ARM64: ${{ steps.download.outputs.checksum_arm64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $version = $env:VERSION
+          $buildDir = Join-Path $env:RUNNER_TEMP 'choco-build'
+          Remove-Item -LiteralPath $buildDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $buildDir, (Join-Path $buildDir 'tools') | Out-Null
+
+          $replacements = @{
+            '__VERSION__' = $version
+            '__CHECKSUM_X64__' = $env:CHECKSUM_X64
+            '__CHECKSUM_ARM64__' = $env:CHECKSUM_ARM64
+          }
+
+          $templates = @(
+            @{ Source = 'packaging/chocolatey/killport.nuspec'; Destination = (Join-Path $buildDir 'killport.nuspec') },
+            @{ Source = 'packaging/chocolatey/tools/chocolateyInstall.ps1'; Destination = (Join-Path $buildDir 'tools/chocolateyInstall.ps1') },
+            @{ Source = 'packaging/chocolatey/tools/chocolateyUninstall.ps1'; Destination = (Join-Path $buildDir 'tools/chocolateyUninstall.ps1') }
+          )
+
+          foreach ($template in $templates) {
+            $content = Get-Content -LiteralPath $template.Source -Raw
+            foreach ($key in $replacements.Keys) {
+              $content = $content.Replace($key, $replacements[$key])
+            }
+            if ($content -match '__[A-Z0-9_]+__') {
+              throw "Template '$($template.Source)' still contains a placeholder after rendering; refusing to pack it."
+            }
+            Set-Content -LiteralPath $template.Destination -Value $content -Encoding utf8 -NoNewline
+          }
+
+          $nuspec = Join-Path $buildDir 'killport.nuspec'
+          choco pack $nuspec --output-directory $buildDir --version $version
+          if ($LASTEXITCODE -ne 0) {
+            throw 'choco pack failed.'
+          }
+
+          $package = Join-Path $buildDir "killport.$version.nupkg"
+          if (-not (Test-Path -LiteralPath $package)) {
+            throw "choco pack did not produce the expected package: $package"
+          }
+
+          "build_dir=$buildDir" >> $env:GITHUB_OUTPUT
+          "package=$package" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Packed $package"
+
+      - name: Verify the package installs (dry run only)
+        if: steps.resolve.outputs.dry_run == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          BUILD_DIR: ${{ steps.build.outputs.build_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+
+          Write-Host "Installing killport $version from local package source $env:BUILD_DIR"
+          choco install killport --version $version --source $env:BUILD_DIR --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco install failed.' }
+
+          $shim = Join-Path $env:ChocolateyInstall 'bin\killport.exe'
+          if (-not (Test-Path -LiteralPath $shim)) {
+            throw "The killport shim was not created at $shim."
+          }
+
+          $installed = (& $shim --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'The installed killport shim could not be executed.' }
+          if ($installed -notmatch [regex]::Escape($version)) {
+            throw "killport --version returned '$installed'; expected version $version."
+          }
+          Write-Host "killport --version -> $installed"
+
+          choco uninstall killport --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco uninstall failed.' }
+          if (Test-Path -LiteralPath $shim) {
+            throw "The killport shim still exists after uninstall: $shim"
+          }
+          Write-Host 'Install, version check and uninstall all succeeded; nothing was pushed.'
+
+      - name: Check whether the version is already published
+        id: precheck
+        if: steps.resolve.outputs.dry_run == 'false' && env.CHOCO_API_KEY != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+          $exists = $false
+          $note = ''
+
+          try {
+            $url = "$($env:CHOCO_ODATA_ENDPOINT)/FindPackagesById()?id='killport'"
+            $pages = 0
+            while (-not [string]::IsNullOrEmpty($url) -and $pages -lt 20) {
+              $pages++
+              $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 60
+              [xml]$feed = $response.Content
+
+              $entries = @()
+              if ($feed.feed -and $feed.feed.entry) { $entries = @($feed.feed.entry) }
+              foreach ($entry in $entries) {
+                $versionNode = $entry.SelectSingleNode(".//*[local-name()='Version']")
+                if ($versionNode -and $versionNode.InnerText.Trim() -eq $version) {
+                  $exists = $true
+                  break
+                }
+              }
+              if ($exists) { break }
+
+              $next = $feed.SelectSingleNode("/*[local-name()='feed']/*[local-name()='link'][@rel='next']")
+              $url = if ($next) { $next.GetAttribute('href') } else { $null }
+            }
+            $note = "checked $pages OData page(s)"
+          } catch {
+            # The feed could not be queried. Continue to the push: if the version
+            # really exists the server rejects the duplicate and the push step
+            # treats that as a skip.
+            $exists = $false
+            $note = "OData check failed: $($_.Exception.Message)"
+            Write-Warning $note
+          }
+
+          "exists=$($exists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "note=$note" >> $env:GITHUB_OUTPUT
+
+          if ($exists) {
+            Write-Host "killport $version already exists on the community repository; the push will be skipped."
+          } else {
+            Write-Host "killport $version is not published yet; the push will run."
+          }
+
+      - name: Push package to the Chocolatey Community Repository
+        id: push
+        if: steps.resolve.outputs.dry_run == 'false'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          PACKAGE: ${{ steps.build.outputs.package }}
+          PREEXISTING: ${{ steps.precheck.outputs.exists }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+          $key = [string]$env:CHOCO_API_KEY
+          $result = 'skipped'
+
+          if ([string]::IsNullOrWhiteSpace($key)) {
+            $result = 'skipped-no-key'
+            Write-Warning 'CHOCO_API_KEY is not configured; the package was built but not pushed to community.chocolatey.org.'
+          } elseif ($env:PREEXISTING -eq 'true') {
+            $result = 'skipped-existing'
+            Write-Warning "killport $version is already on community.chocolatey.org; skipping the push."
+          } else {
+            Write-Host "Pushing $($env:PACKAGE) to $($env:CHOCO_PUSH_SOURCE) ..."
+            $pushOutput = & choco push $env:PACKAGE --source $env:CHOCO_PUSH_SOURCE --api-key $key --execution-timeout 3600 --no-progress 2>&1
+            $pushExitCode = $LASTEXITCODE
+            $pushOutput | ForEach-Object { Write-Host $_ }
+            $pushText = ($pushOutput | Out-String)
+
+            if ($pushExitCode -ne 0) {
+              if ($pushText -match 'already exists|already been pushed|409|Conflict|duplicate') {
+                $result = 'skipped-existing'
+                Write-Warning "The push was rejected as a duplicate. killport $version is likely already published or still in moderation; treating this as a skip."
+              } elseif ($pushText -match '403|Forbidden|authority to push') {
+                throw "choco push was refused (403 Forbidden). The package id 'killport' may be owned by another maintainer, or CHOCO_API_KEY is invalid. Server output: $pushText"
+              } else {
+                throw "choco push failed with exit code $pushExitCode. Server output: $pushText"
+              }
+            } else {
+              $result = 'pushed'
+              Write-Host 'choco push accepted the package.'
+            }
+          }
+
+          "result=$result" >> $env:GITHUB_OUTPUT
+
+      - name: Write job summary
+        if: always()
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          MODE: ${{ steps.resolve.outputs.mode }}
+          PACKAGE: ${{ steps.build.outputs.package }}
+          CHECKSUM_X64: ${{ steps.download.outputs.checksum_x64 }}
+          CHECKSUM_ARM64: ${{ steps.download.outputs.checksum_arm64 }}
+          PUSH_RESULT: ${{ steps.push.outputs.result }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [string]$env:VERSION
+          $mode = [string]$env:MODE
+          $package = [string]$env:PACKAGE
+          $pushResult = [string]$env:PUSH_RESULT
+
+          $lines = New-Object System.Collections.Generic.List[string]
+          [void]$lines.Add('## Chocolatey: killport ' + $(if ($version) { $version } else { '(unresolved)' }))
+          [void]$lines.Add('')
+          [void]$lines.Add('| Item | Value |')
+          [void]$lines.Add('| --- | --- |')
+          [void]$lines.Add('| Version | ' + $version + ' |')
+          [void]$lines.Add('| Release tag | ' + [string]$env:TAG + ' |')
+          [void]$lines.Add('| Mode | ' + $mode + ' |')
+          [void]$lines.Add('| Package | `' + $package + '` |')
+          [void]$lines.Add('| SHA256 Windows x64 | `' + [string]$env:CHECKSUM_X64 + '` |')
+          [void]$lines.Add('| SHA256 Windows ARM64 | `' + [string]$env:CHECKSUM_ARM64 + '` |')
+          [void]$lines.Add('| Job status | ' + [string]$env:JOB_STATUS + ' |')
+          [void]$lines.Add('')
+
+          if ($env:JOB_STATUS -eq 'failure') {
+            [void]$lines.Add('**RESULT: FAILED** - see the failed step above for details.')
+            [void]$lines.Add('')
+            [void]$lines.Add('Nothing was published by this run unless an earlier step reported success.')
+          } elseif ($mode -eq 'dry-run') {
+            [void]$lines.Add('**RESULT: VALIDATED (dry run)** - the package was built and installed/uninstalled locally on the runner. **Nothing was pushed.**')
+            [void]$lines.Add('')
+            [void]$lines.Add('Next step: re-run with `dry_run=false` (workflow_dispatch) or let release.yml call this workflow to publish.')
+          } elseif ($pushResult -eq 'skipped-no-key') {
+            [void]$lines.Add('**SKIPPED: CHOCO_API_KEY secret not configured.** The package was built and validated but was **not** pushed.')
+            [void]$lines.Add('')
+            [void]$lines.Add('Next step: add the `CHOCO_API_KEY` repository secret (see `packaging/chocolatey/README.md`) and re-run this workflow with `dry_run=false`.')
+          } elseif ($pushResult -eq 'skipped-existing') {
+            [void]$lines.Add('**SKIPPED: version already exists.** killport ' + $version + ' is already published or is currently in moderation, so no push was made.')
+            [void]$lines.Add('')
+            [void]$lines.Add('Next step: watch https://community.chocolatey.org/packages/killport and respond to the review comments if a moderator asked for changes.')
+          } elseif ($pushResult -eq 'pushed') {
+            [void]$lines.Add('**RESULT: PUSHED** - the package was accepted by https://push.chocolatey.org/.')
+            [void]$lines.Add('')
+            [void]$lines.Add('Next steps:')
+            [void]$lines.Add('')
+            [void]$lines.Add('1. Automated validation, verification and VirusTotal scanning start within about 30 minutes.')
+            [void]$lines.Add('2. A moderator then reviews the package before it is approved. First-time packages can take days to several weeks.')
+            [void]$lines.Add('3. Track it at https://community.chocolatey.org/packages/killport and answer any review comments (re-submit the same version after required changes).')
+          } else {
+            [void]$lines.Add('**RESULT: ' + $pushResult + '**')
+          }
+
+          $lines | ForEach-Object { $_ } | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

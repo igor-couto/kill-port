@@ -1,0 +1,521 @@
+name: Publish WinGet
+
+# Validates the WinGet manifests for killport and, when not in dry-run mode,
+# opens a pull request against microsoft/winget-pkgs with wingetcreate.
+#
+# Can be triggered in three ways:
+#   * release:published        - automatic publish (used by release.yml via workflow_call)
+#   * workflow_dispatch        - manual backfill / re-run (dry_run defaults to true)
+#   * workflow_call            - reusable-workflow interface for .github/workflows/release.yml
+#
+# See packaging/winget/README.md for the one-time setup (WINGET_TOKEN secret,
+# CLA signature, winget-pkgs fork) and for the publishing/moderation flow.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.1.0 or v0.1.0. Empty = latest release."
+        required: false
+        type: string
+      dry_run:
+        description: "Validate only; do not open a PR."
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      WINGET_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-winget
+  cancel-in-progress: false
+
+env:
+  PACKAGE_IDENTIFIER: IgorCouto.killport
+  # Pinned wingetcreate release (microsoft/winget-create) and its SHA256, from
+  # https://github.com/microsoft/winget-create/releases/tag/v1.28.1.0
+  WINGETCREATE_VERSION: "1.28.1.0"
+  WINGETCREATE_SHA256: 63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413
+  # Pinned Python dependencies for the fallback validator used when the runner
+  # has no WinGet client (see packaging/winget/validate_manifests.py).
+  PIP_PYYAML_VERSION: "6.0.3"
+  PIP_JSONSCHEMA_VERSION: "4.26.0"
+
+jobs:
+  publish:
+    name: Validate and submit
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check that this revision contains the WinGet packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $requiredFiles = @(
+            'packaging/winget/IgorCouto.killport.yaml',
+            'packaging/winget/IgorCouto.killport.installer.yaml',
+            'packaging/winget/IgorCouto.killport.locale.en-US.yaml',
+            'packaging/winget/validate_manifests.py'
+          )
+          $missingFiles = @($requiredFiles | Where-Object { -not (Test-Path -LiteralPath $_) })
+          if ($missingFiles.Count -gt 0) {
+            throw ("This tag predates the WinGet packaging (missing: " + ($missingFiles -join ', ') + "). Backfill with workflow_dispatch from the default branch instead of re-publishing the release.")
+          }
+          Write-Host "WinGet packaging files present for this revision."
+
+      - name: Resolve version and dry-run mode
+        id: resolve
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # This workflow is also a reusable workflow, so github.event_name is
+          # the caller's event (push, pull_request, ...), not "workflow_call".
+          # The version/dry-run inputs therefore come from the unified "inputs"
+          # context, which is populated for both workflow_dispatch and
+          # workflow_call. A direct release event has no inputs and uses the
+          # release tag instead. dry_run is true only for the literal "true".
+          $dryRun = ($env:INPUT_DRY_RUN -ceq 'true')
+
+          $version = $env:INPUT_VERSION
+          if (-not $version) { $version = $env:RELEASE_TAG }
+
+          if (-not $version) {
+            Write-Host 'No version input and no release event; resolving the latest GitHub release.'
+            $version = gh release view --json tagName --jq .tagName
+            if ($LASTEXITCODE -ne 0 -or -not $version) {
+              throw 'Could not resolve the latest release with "gh release view".'
+            }
+          }
+
+          $version = ([string]$version).Trim() -replace '^[vV]', ''
+          if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.+-]*$') {
+            throw "Refusing to use unsupported version '$version' (expected a release version such as 0.1.0)."
+          }
+
+          Write-Host "Version: $version"
+          Write-Host "Dry run: $($dryRun.ToString().ToLowerInvariant())"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dry_run=$($dryRun.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Download Windows release assets
+        id: assets
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = "v$env:VERSION"
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
+          $assetDir = Join-Path $env:RUNNER_TEMP 'winget-assets'
+          New-Item -ItemType Directory -Force $assetDir | Out-Null
+
+          $assets = [ordered]@{
+            x64   = "killport-$env:VERSION-windows-x86_64.zip"
+            arm64 = "killport-$env:VERSION-windows-aarch64.zip"
+          }
+          foreach ($architecture in $assets.Keys) {
+            $fileName = $assets[$architecture]
+            $url = "$baseUrl/$fileName"
+            $path = Join-Path $assetDir $fileName
+            Write-Host "Downloading $url"
+            curl.exe -fsSL --retry 3 --retry-delay 2 -o $path $url
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $path)) {
+              throw "Failed to download $url"
+            }
+            $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+            Write-Host "$fileName sha256=$sha256"
+            "zip_$architecture=$path" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "sha256_$architecture=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+          # Sanity-check the x64 archive layout and binary version before the
+          # hashes are written into the manifests.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $x64Zip = Join-Path $assetDir $assets['x64']
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($x64Zip)
+          try {
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $archive.Dispose()
+          }
+          Write-Host ("x64 archive entries: " + ($entryNames -join ', '))
+          foreach ($required in @('killport.exe', 'LICENSE')) {
+            if ($entryNames -notcontains $required) {
+              throw "x64 archive is missing $required (found: $($entryNames -join ', '))"
+            }
+          }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP 'winget-x64-check'
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -Recurse -Force -LiteralPath $extractDir }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($x64Zip, $extractDir)
+          $reportedVersion = ((& (Join-Path $extractDir 'killport.exe') --version) 2>&1 | Out-String).Trim()
+          Write-Host "x64 killport --version => $reportedVersion"
+          if ($reportedVersion -notmatch [regex]::Escape($env:VERSION)) {
+            throw "The x64 binary reported '$reportedVersion' but the release version is $env:VERSION."
+          }
+
+      - name: Render WinGet manifests
+        id: render
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          X64_SHA256: ${{ steps.assets.outputs.sha256_x64 }}
+          ARM64_SHA256: ${{ steps.assets.outputs.sha256_arm64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'winget-build'
+          $manifestDir = Join-Path $buildRoot "manifests\i\IgorCouto\killport\$env:VERSION"
+          New-Item -ItemType Directory -Force $manifestDir | Out-Null
+
+          $replacements = [ordered]@{
+            '__VERSION__'      = $env:VERSION
+            '__SHA256_X64__'   = $env:X64_SHA256
+            '__SHA256_ARM64__' = $env:ARM64_SHA256
+          }
+          $templateFiles = @(
+            'IgorCouto.killport.yaml',
+            'IgorCouto.killport.installer.yaml',
+            'IgorCouto.killport.locale.en-US.yaml'
+          )
+          foreach ($templateFile in $templateFiles) {
+            $templatePath = Join-Path 'packaging/winget' $templateFile
+            if (-not (Test-Path -LiteralPath $templatePath)) {
+              throw "Missing WinGet manifest template: $templatePath"
+            }
+            $content = [System.IO.File]::ReadAllText($templatePath)
+            foreach ($placeholder in $replacements.Keys) {
+              $content = $content.Replace($placeholder, $replacements[$placeholder])
+            }
+            if ($content -match '__[A-Z0-9_]+__') {
+              throw "Unreplaced template placeholder in $templateFile"
+            }
+            [System.IO.File]::WriteAllText(
+              (Join-Path $manifestDir $templateFile),
+              $content,
+              (New-Object System.Text.UTF8Encoding($false))
+            )
+          }
+
+          Write-Host "Rendered manifests in $manifestDir"
+          Get-ChildItem -LiteralPath $manifestDir | ForEach-Object { Write-Host "  $($_.Name)" }
+          Get-Content -LiteralPath (Join-Path $manifestDir 'IgorCouto.killport.installer.yaml') | ForEach-Object { Write-Host $_ }
+          "manifest_dir=$manifestDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Validate WinGet manifests
+        id: validate
+        shell: pwsh
+        env:
+          MANIFEST_DIR: ${{ steps.render.outputs.manifest_dir }}
+          X64_ZIP: ${{ steps.assets.outputs.zip_x64 }}
+          ARM64_ZIP: ${{ steps.assets.outputs.zip_arm64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $winget = Get-Command winget -ErrorAction SilentlyContinue
+          if ($winget) {
+            $clientVersion = ((& winget --version) 2>&1 | Out-String).Trim()
+            Write-Host "Validating with the WinGet client on this runner: $clientVersion"
+            & winget validate --manifest $env:MANIFEST_DIR --disable-interactivity
+            if ($LASTEXITCODE -ne 0) {
+              throw "winget validate failed with exit code $LASTEXITCODE"
+            }
+            $validationResult = "winget validate ($clientVersion)"
+          } else {
+            Write-Host '::warning::The WinGet client is not available on this runner; using the repository fallback validator.'
+            python -m pip install --quiet --disable-pip-version-check "pyyaml==$env:PIP_PYYAML_VERSION" "jsonschema==$env:PIP_JSONSCHEMA_VERSION"
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Failed to install the pinned Python validation dependencies.'
+            }
+            python 'packaging/winget/validate_manifests.py' --manifest-dir $env:MANIFEST_DIR --x64-zip $env:X64_ZIP --arm64-zip $env:ARM64_ZIP
+            if ($LASTEXITCODE -ne 0) {
+              throw "Fallback manifest validation failed with exit code $LASTEXITCODE"
+            }
+            $validationResult = 'jsonschema fallback (WinGet client unavailable)'
+          }
+
+          Write-Host "Validation result: $validationResult"
+          "result=$validationResult" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Dry run - install and uninstall from the local manifest
+        id: localtest
+        if: steps.resolve.outputs.dry_run == 'true'
+        shell: pwsh
+        env:
+          MANIFEST_DIR: ${{ steps.render.outputs.manifest_dir }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          PACKAGE_IDENTIFIER: ${{ env.PACKAGE_IDENTIFIER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $winget = Get-Command winget -ErrorAction SilentlyContinue
+          if (-not $winget) {
+            Write-Host '::warning::WinGet client unavailable on this runner; skipping the local install/uninstall smoke test.'
+            'result=skipped (WinGet client unavailable)' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          # Local manifest installation is normally enabled via Group Policy or
+          # an elevated "winget settings"; GitHub-hosted runners are elevated.
+          & winget settings --enable LocalManifestFiles 2>&1 | Out-Host
+
+          Write-Host '=== winget install --manifest ==='
+          $installArguments = @(
+            'install', '--manifest', $env:MANIFEST_DIR,
+            '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
+          )
+          $installOutput = (& winget @installArguments 2>&1 | Out-String)
+          Write-Host $installOutput
+          if ($LASTEXITCODE -ne 0) {
+            if ($installOutput -match '(?i)malware|archive scan') {
+              Write-Host '::warning::The local archive malware scan blocked the install; retrying with --ignore-local-archive-malware-scan for this smoke test.'
+              $installOutput = (& winget @installArguments '--ignore-local-archive-malware-scan' 2>&1 | Out-String)
+              Write-Host $installOutput
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "winget install --manifest failed with exit code $LASTEXITCODE"
+            }
+          }
+
+          $packageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+          $installedExe = Get-ChildItem -Path $packageRoot -Recurse -Filter killport.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*IgorCouto.killport*' } |
+            Select-Object -First 1
+          if (-not $installedExe) {
+            throw 'killport.exe was not found under the WinGet portable package root after install.'
+          }
+
+          $installedVersion = ((& $installedExe.FullName --version) 2>&1 | Out-String).Trim()
+          Write-Host "installed killport --version => $installedVersion"
+          if ($installedVersion -notmatch [regex]::Escape($env:VERSION)) {
+            throw "The installed killport reports '$installedVersion' but the release version is $env:VERSION."
+          }
+
+          $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\killport.exe'
+          if (Test-Path -LiteralPath $aliasPath) {
+            $aliasVersion = ((& $aliasPath --version) 2>&1 | Out-String).Trim()
+            Write-Host "portable alias killport --version => $aliasVersion"
+          } else {
+            Write-Host 'No portable link was created (WinGet added the package directory to PATH instead on this runner).'
+          }
+
+          Write-Host '=== winget uninstall ==='
+          & winget uninstall --manifest $env:MANIFEST_DIR --disable-interactivity 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host 'Uninstall from the local manifest failed; retrying by package identifier.'
+            & winget uninstall $env:PACKAGE_IDENTIFIER --force --disable-interactivity 2>&1 | Out-Host
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw 'winget uninstall failed; the local install test left the package behind.'
+          }
+
+          Start-Sleep -Seconds 2
+          if (Test-Path -LiteralPath $installedExe.FullName) {
+            throw "The portable package directory still exists after uninstall: $($installedExe.DirectoryName)"
+          }
+          if (Test-Path -LiteralPath $aliasPath) {
+            throw "The portable link still exists after uninstall: $aliasPath"
+          }
+
+          Write-Host 'Install/uninstall smoke test passed and left no package files behind.'
+          "result=install+uninstall passed on $($env:RUNNER_OS)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check whether this version already needs publishing
+        id: preconditions
+        if: steps.resolve.outputs.dry_run != 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          PACKAGE_IDENTIFIER: ${{ env.PACKAGE_IDENTIFIER }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $action = 'submit'
+          $versionManifestUrl = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/i/IgorCouto/killport/$env:VERSION/IgorCouto.killport.yaml"
+          $status = [int](curl.exe -s -o NUL -w '%{http_code}' $versionManifestUrl)
+          Write-Host "HTTP $status for $versionManifestUrl"
+
+          if ($status -eq 200) {
+            Write-Host "Version $env:VERSION is already published in microsoft/winget-pkgs; nothing to do."
+            $action = 'skip-published'
+          } elseif (-not $env:WINGET_TOKEN) {
+            Write-Host '::warning::WINGET_TOKEN is not configured; skipping the WinGet submission for this release.'
+            $action = 'skip-missing-token'
+          } else {
+            # An open (not yet merged) pull request for the same version counts as
+            # already published; never open a duplicate PR.
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $headers = @{
+              Authorization = "Bearer $env:WINGET_TOKEN"
+              Accept        = 'application/vnd.github+json'
+              'User-Agent'  = 'killport-publish-winget'
+            }
+            $query = [uri]::EscapeDataString("repo:microsoft/winget-pkgs is:pr is:open $env:PACKAGE_IDENTIFIER")
+            try {
+              $search = Invoke-RestMethod -Method Get -Uri "https://api.github.com/search/issues?q=$query&per_page=100" -Headers $headers
+            } catch {
+              throw "Could not query open pull requests in microsoft/winget-pkgs: $($_.Exception.Message)"
+            }
+            $titleNeedle = "$env:PACKAGE_IDENTIFIER version $env:VERSION"
+            $openPullRequest = $search.items | Where-Object { $_.title -like "*$titleNeedle*" } | Select-Object -First 1
+            if ($openPullRequest) {
+              Write-Host "An open pull request already proposes $env:PACKAGE_IDENTIFIER $env:VERSION: $($openPullRequest.html_url)"
+              $action = 'skip-open-pr'
+              "pr_url=$($openPullRequest.html_url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            }
+          }
+
+          Write-Host "Publish action: $action"
+          "action=$action" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Submit pull request to microsoft/winget-pkgs
+        id: submit
+        if: steps.resolve.outputs.dry_run != 'true' && steps.preconditions.outputs.action == 'submit'
+        shell: pwsh
+        env:
+          MANIFEST_DIR: ${{ steps.render.outputs.manifest_dir }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          PACKAGE_IDENTIFIER: ${{ env.PACKAGE_IDENTIFIER }}
+          WINGETCREATE_VERSION: ${{ env.WINGETCREATE_VERSION }}
+          WINGETCREATE_SHA256: ${{ env.WINGETCREATE_SHA256 }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $toolDir = Join-Path $env:RUNNER_TEMP 'wingetcreate'
+          New-Item -ItemType Directory -Force $toolDir | Out-Null
+          $toolPath = Join-Path $toolDir 'wingetcreate.exe'
+          $toolUrl = "https://github.com/microsoft/winget-create/releases/download/v$env:WINGETCREATE_VERSION/wingetcreate.exe"
+          Write-Host "Downloading wingetcreate: $toolUrl"
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $toolPath $toolUrl
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download wingetcreate from $toolUrl"
+          }
+
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $toolPath).Hash.ToLowerInvariant()
+          $expectedSha256 = $env:WINGETCREATE_SHA256.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "wingetcreate SHA256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          Write-Host "wingetcreate SHA256 verified: $actualSha256"
+
+          $prTitle = "New package: $env:PACKAGE_IDENTIFIER version $env:VERSION"
+          Write-Host "Submitting pull request titled '$prTitle'"
+          $output = (& $toolPath submit --prtitle $prTitle --no-open $env:MANIFEST_DIR 2>&1 | Out-String)
+          $redacted = $output
+          if ($env:WINGET_TOKEN) {
+            $redacted = $redacted.Replace($env:WINGET_TOKEN, '***')
+          }
+          Write-Host $redacted
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate submit failed with exit code $LASTEXITCODE (see the output above)."
+          }
+
+          $pullRequestMatch = [regex]::Match($redacted, 'https://github\.com/microsoft/winget-pkgs/pull/\d+')
+          if ($pullRequestMatch.Success) {
+            Write-Host "Pull request opened: $($pullRequestMatch.Value)"
+            "pr_url=$($pullRequestMatch.Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host 'wingetcreate did not print a pull request URL; check the output above.'
+          }
+
+      - name: Write job summary
+        if: always()
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          JOB_STATUS: ${{ job.status }}
+          PACKAGE_IDENTIFIER: ${{ env.PACKAGE_IDENTIFIER }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+          VALIDATION_RESULT: ${{ steps.validate.outputs.result }}
+          LOCAL_TEST_RESULT: ${{ steps.localtest.outputs.result }}
+          PUBLISH_ACTION: ${{ steps.preconditions.outputs.action }}
+          PR_URL: ${{ steps.preconditions.outputs.pr_url || steps.submit.outputs.pr_url }}
+        run: |
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add('## WinGet publishing for killport')
+          $lines.Add('')
+          $lines.Add('| Field | Value |')
+          $lines.Add('| --- | --- |')
+          $lines.Add("| Version | ``$($env:VERSION)`` |")
+          $mode = if ($env:DRY_RUN -eq 'true') { 'dry run (validate only, no pull request)' } else { 'publish' }
+          $lines.Add("| Mode | $mode |")
+          $lines.Add("| Trigger | ``$($env:EVENT_NAME)`` |")
+          $lines.Add("| Manifest validation | $($env:VALIDATION_RESULT) |")
+          if ($env:LOCAL_TEST_RESULT) {
+            $lines.Add("| Local install test | $($env:LOCAL_TEST_RESULT) |")
+          }
+          $lines.Add("| Job status | $($env:JOB_STATUS) |")
+          $lines.Add('')
+
+          switch ($env:PUBLISH_ACTION) {
+            'skip-published' {
+              $lines.Add("Version **$($env:VERSION)** is already published in ``microsoft/winget-pkgs``; no pull request was opened.")
+              $lines.Add('')
+              $lines.Add("Install it with: ``winget install --id $($env:PACKAGE_IDENTIFIER) -e``")
+            }
+            'skip-open-pr' {
+              $lines.Add("An open pull request already proposes version **$($env:VERSION)**: $($env:PR_URL)")
+            }
+            'skip-missing-token' {
+              $lines.Add('> [!WARNING]')
+              $lines.Add('> **SKIPPED: WINGET_TOKEN secret not configured.** No pull request was opened.')
+              $lines.Add('')
+              $lines.Add('Add a classic GitHub personal access token with the `public_repo` scope as the repository secret `WINGET_TOKEN`, then re-run this workflow:')
+              $lines.Add('')
+              $lines.Add('```')
+              $lines.Add("gh workflow run publish-winget.yml -f version=$($env:VERSION) -f dry_run=false")
+              $lines.Add('```')
+            }
+            'submit' {
+              if ($env:JOB_STATUS -eq 'success') {
+                $lines.Add("Pull request: $($env:PR_URL)")
+                $lines.Add('')
+                $lines.Add('The winget-pkgs validation app now reviews the PR; see packaging/winget/README.md for the review flow and expected lead time.')
+              } else {
+                $lines.Add('Submission did not complete; see the failing step above.')
+              }
+            }
+            default {
+              if ($env:DRY_RUN -eq 'true') {
+                $lines.Add('Dry run complete: manifests were rendered and validated. Re-run with `dry_run=false` to open the pull request.')
+              }
+            }
+          }
+
+          $summaryPath = $env:GITHUB_STEP_SUMMARY
+          if ($summaryPath) {
+            $lines | Out-File -FilePath $summaryPath -Append -Encoding utf8
+          } else {
+            $lines | Out-File -FilePath ([System.IO.Path]::GetTempFileName()) -Append -Encoding utf8
+          }

@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+PackageIdentifier: IgorCouto.killport
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Igor Couto
+PublisherUrl: https://github.com/igor-couto
+PublisherSupportUrl: https://github.com/igor-couto/kill-port/issues
+Author: Igor Couto
+PackageName: killport
+PackageUrl: https://github.com/igor-couto/kill-port
+License: MIT
+LicenseUrl: https://github.com/igor-couto/kill-port/blob/v__VERSION__/LICENSE
+Copyright: Copyright (c) Igor Couto
+ShortDescription: Free a TCP port by terminating the processes listening on it.
+Description: |-
+  killport is a small, zero-dependency command-line tool that frees a TCP port by
+  finding and terminating the processes listening on it. It inspects IPv4 and IPv6
+  listeners, then stops every process that owns a matching socket. If no process is
+  listening on the port, killport reports that the port is already free and exits
+  successfully, which makes it safe to call from scripts.
+
+  Usage: killport [OPTIONS] <PORT>
+
+    -n, --dry-run         List matching processes without terminating them
+        --timeout <SECS>  Seconds to wait for the port to close before forcing an
+                          exit (0-3600, default 5)
+    -h, --help            Print help
+    -V, --version         Print version
+
+  Exit codes:
+    0  The port is free, or a dry run completed successfully
+    1  Discovery failed or the port could not be freed
+    2  Invalid command-line usage
+
+  Terminating processes owned by another user requires an elevated terminal on
+  Windows (or root on Linux).
+Moniker: killport
+Tags:
+  - cli
+  - developer-tools
+  - networking
+  - port
+  - process
+  - tcp
+  - troubleshooting
+ReleaseNotesUrl: https://github.com/igor-couto/kill-port/releases/tag/v__VERSION__
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

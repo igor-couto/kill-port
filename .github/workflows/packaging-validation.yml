@@ -1,0 +1,58 @@
+name: Packaging validation
+
+# Build and validate exactly what the publish workflows would push, without any
+# registry credentials. Runs when packaging or release automation changes so
+# problems surface on the pull request, not after a tag is pushed.
+
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/publish-*.yml"
+      - ".github/workflows/packaging-validation.yml"
+      - ".github/workflows/release.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "packaging/**"
+      - ".github/workflows/publish-*.yml"
+      - ".github/workflows/packaging-validation.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chocolatey:
+    name: Chocolatey (dry run)
+    uses: ./.github/workflows/publish-chocolatey.yml
+    with:
+      dry_run: true
+    secrets: inherit
+
+  winget:
+    name: WinGet (dry run)
+    uses: ./.github/workflows/publish-winget.yml
+    with:
+      dry_run: true
+    secrets: inherit
+
+  apt:
+    name: APT repository (dry run)
+    # The publish-apt workflow declares the Pages/OIDC permissions it needs for
+    # its deploy job. Dry runs never deploy, but the caller must still grant the
+    # same scopes so the reusable workflow call is valid.
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish-apt.yml
+    with:
+      dry_run: true
+    secrets: inherit

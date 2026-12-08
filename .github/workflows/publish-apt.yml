@@ -1,0 +1,402 @@
+name: Publish APT Repository
+
+# Builds, signs and deploys the killport APT repository to GitHub Pages
+# (https://igor-couto.github.io/kill-port/) using the supported Pages artifact
+# deployment, i.e. actions/upload-pages-artifact + actions/deploy-pages.
+#
+# There is no gh-pages branch: GitHub Releases are the immutable version store.
+# Every run enumerates all published (non-draft, non-prerelease) releases,
+# downloads every .deb asset from them, rebuilds the whole repository and
+# deploys it. A re-run or a backfill therefore reproduces the complete
+# repository, and no state has to be carried between runs.
+#
+# See packaging/apt/README.md for the repository layout, the one-time GitHub
+# Pages setup and the signing key strategy.
+#
+# This file is both a standalone workflow (release / manual runs) and a
+# reusable workflow that .github/workflows/release.yml can call:
+#
+#   jobs:
+#     publish-apt:
+#       permissions:
+#         contents: read
+#         pages: write
+#         id-token: write
+#       uses: ./.github/workflows/publish-apt.yml
+#       with:
+#         version: ${{ github.ref_name }}
+#       secrets: inherit
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.1.0 or v0.1.0. Empty = latest release."
+        required: false
+        type: string
+      dry_run:
+        description: "Build and verify only; do not deploy to GitHub Pages."
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: publish-apt
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    # Prereleases are not published to the APT repository.
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+    steps:
+      - name: Resolve version and mode
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ] && [ -n "${RELEASE_TAG:-}" ]; then
+            version="$RELEASE_TAG"
+          fi
+          if [ -z "$version" ]; then
+            version="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')"
+          fi
+          version="${version#v}"
+
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::could not resolve a valid release version (got: '$version')"
+            exit 1
+          fi
+
+          # dry_run is true only for an explicit boolean true input, so release
+          # runs deploy and manual runs default to a safe build-and-verify pass.
+          dry_run=false
+          if [ "${INPUT_DRY_RUN:-}" = "true" ]; then
+            dry_run=true
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "Resolved killport $version (dry_run=$dry_run, event=$GITHUB_EVENT_NAME)"
+
+  build:
+    name: Build and verify repository
+    needs: resolve
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.mode.outputs.publish }}
+    env:
+      PACKAGE: killport
+      VERSION: ${{ needs.resolve.outputs.version }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check that this ref contains the APT packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f packaging/apt/build-repo.sh ]; then
+            echo "::error::packaging/apt/build-repo.sh is missing from the checked-out ref ($GITHUB_REF_NAME @ $GITHUB_SHA)."
+            {
+              echo "## :x: This tag predates the APT packaging"
+              echo ""
+              echo "\`packaging/apt/build-repo.sh\` is not part of the ref that was checked out:"
+              echo "\`$GITHUB_REF_NAME\` (\`$GITHUB_SHA\`)."
+              echo ""
+              echo "For a release that was published before this workflow existed, do not"
+              echo "re-publish the tag. Backfill it from the default branch instead:"
+              echo ""
+              echo "1. Actions -> **Publish APT Repository** -> **Run workflow**"
+              echo "2. \`version\`: \`$VERSION\` (or leave empty to use the latest release)"
+              echo "3. \`dry_run\`: \`false\`"
+              echo ""
+              echo "That run checks out the default branch, so the builder and the templates"
+              echo "are present, and it rebuilds the repository from the GitHub release assets."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Import signing key
+        if: env.GPG_PRIVATE_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keys exported from Windows often carry CRLF line endings, which the
+          # armor parser rejects; strip them before importing.
+          printf '%s\n' "$GPG_PRIVATE_KEY" | tr -d '\r' | gpg --batch --import
+
+      - name: Generate throwaway signing key (no secret configured)
+        if: env.GPG_PRIVATE_KEY == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The build and the apt verification still run without a signing
+          # secret, using a throwaway key. GPG_KEY_SOURCE marks the key as
+          # ephemeral so nothing can be deployed with it.
+          gpg --batch --pinentry-mode loopback --passphrase '' \
+            --quick-gen-key \
+            'killport apt repository (ephemeral CI key) <apt-ephemeral@killport.invalid>' \
+            rsa4096 sign never
+          echo "GPG_KEY_SOURCE=ephemeral" >> "$GITHUB_ENV"
+          echo "::warning::GPG_PRIVATE_KEY is not configured: built and verified with a throwaway key, nothing will be deployed."
+
+      - name: Decide whether to deploy
+        id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish=false
+          if [ "$DRY_RUN" != "true" ] &&
+             [ -n "${GPG_PRIVATE_KEY:-}" ] &&
+             [ "${GPG_KEY_SOURCE:-configured}" != "ephemeral" ]; then
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Deploy: $publish (dry_run=$DRY_RUN, signing key: ${GPG_KEY_SOURCE:-repository secret})"
+
+      - name: Download .deb assets from every published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p debs
+
+          # GitHub Releases are the version store: collect every published
+          # (non-draft, non-prerelease) release and dedupe assets by filename.
+          tags="$(gh release list \
+            --repo "$GITHUB_REPOSITORY" \
+            --limit 1000 \
+            --json tagName,isDraft,isPrerelease \
+            --jq '.[] | select((.isDraft or .isPrerelease) | not) | .tagName')"
+          if [ -z "$tags" ]; then
+            echo "::error::no published (non-draft, non-prerelease) releases found in $GITHUB_REPOSITORY"
+            exit 1
+          fi
+
+          declare -A seen=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name | select(endswith(".deb"))')"
+            if [ -z "$assets" ]; then
+              echo "::warning::release $tag has no .deb assets; skipping it"
+              continue
+            fi
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [ -n "${seen[$asset]:-}" ]; then
+                echo "already downloaded: $asset"
+                continue
+              fi
+              seen[$asset]=1
+              echo "downloading $asset (from $tag)"
+              gh release download "$tag" \
+                --repo "$GITHUB_REPOSITORY" --dir debs --pattern "$asset"
+            done <<< "$assets"
+          done <<< "$tags"
+
+          count="$(find debs -maxdepth 1 -type f -name '*.deb' | wc -l | tr -d ' ')"
+          echo "collected $count .deb asset(s) from $(printf '%s\n' "$tags" | wc -l | tr -d ' ') release(s)"
+          if [ "$count" -lt 1 ]; then
+            echo "::error::no .deb assets could be downloaded"
+            exit 1
+          fi
+          if ! ls debs/"${PACKAGE}"_"${VERSION}"-*_*.deb >/dev/null 2>&1; then
+            echo "::error::no .deb asset for the target version ${VERSION} (tag ${TAG}) was found in the published releases"
+            exit 1
+          fi
+          ls -l debs
+
+      - name: Build and sign the APT repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GPG_KEY_SOURCE:-}" = "ephemeral" ]; then
+            unset GPG_PASSPHRASE
+          fi
+          mkdir -p _site
+          bash packaging/apt/build-repo.sh \
+            --repo-dir "${GITHUB_WORKSPACE}/_site" \
+            --debs-dir "${GITHUB_WORKSPACE}/debs" \
+            --version "$VERSION" \
+            --package "$PACKAGE" \
+            --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY##*/}"
+
+      - name: Verify the repository with a real apt client
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_WORKSPACE}/_site"
+          keyring=/etc/apt/keyrings/killport.gpg
+          source=/etc/apt/sources.list.d/killport.list
+
+          # The published killport.gpg is a binary keyring, so apt can use it
+          # directly; killport.asc must dearmor to exactly the same bytes.
+          gpg --batch --show-keys --with-colons "$repo/killport.gpg" >/dev/null
+          gpg --dearmor --yes --output /tmp/killport-keyring.gpg "$repo/killport.asc"
+          cmp "$repo/killport.gpg" /tmp/killport-keyring.gpg
+
+          # Prove the detached signature with the exported public key.
+          gpgv --keyring "$repo/killport.gpg" \
+            "$repo/dists/stable/Release.gpg" "$repo/dists/stable/Release"
+
+          # Then install through apt exactly like a user would, from a file://
+          # source that has no [trusted=yes] shortcut.
+          sudo install -d -m 0755 /etc/apt/keyrings
+          sudo install -m 0644 "$repo/killport.gpg" "$keyring"
+          echo "deb [signed-by=$keyring] file://$repo stable main" \
+            | sudo tee "$source" >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends killport
+          installed="$(killport --version)"
+          echo "killport --version => $installed"
+          test -x /usr/bin/killport
+          test "$installed" = "killport $VERSION"
+
+          # Leave the runner clean.
+          sudo apt-get purge -y killport
+          sudo rm -f "$source" "$keyring"
+          sudo apt-get update
+
+      - name: Upload the repository as a Pages artifact
+        if: steps.mode.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Report a deliberately skipped deployment
+        if: env.DRY_RUN != 'true' && steps.mode.outputs.publish != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::warning::SKIPPED: GPG_PRIVATE_KEY secret is not configured; nothing was deployed to GitHub Pages."
+          {
+            echo "## :warning: SKIPPED: signing secret not configured"
+            echo ""
+            echo "The deploy path was reached, but the \`GPG_PRIVATE_KEY\` secret is not"
+            echo "configured, so the repository was built and verified but **not deployed**."
+            echo ""
+            echo "Add the repository secrets \`GPG_PRIVATE_KEY\` and \`GPG_PASSPHRASE\`, then"
+            echo "re-run this workflow for killport $VERSION."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        env:
+          PUBLISH: ${{ steps.mode.outputs.publish }}
+        run: |
+          set -euo pipefail
+          pages_url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY##*/}"
+          {
+            echo "## killport APT repository"
+            echo ""
+            echo "- version: \`${VERSION}\` (tag \`${TAG}\`)"
+            echo "- mode: $( [ "$DRY_RUN" = "true" ] && echo 'dry run (nothing deployed)' || echo 'publish' )"
+            echo "- deployment: $( [ "${PUBLISH:-false}" = "true" ] && echo "uploaded as a Pages artifact for \`deploy\` job" || echo 'skipped' )"
+            if [ -d _site/pool ]; then
+              echo "- architectures: \`$(ls _site/dists/stable/main 2>/dev/null | sed 's/^binary-//' | tr '\n' ' ' | sed 's/ $//')\`"
+              echo "- packages in the repository:"
+              find _site/pool -type f -name '*.deb' -printf '  - `%f`\n' | sort
+            fi
+            if [ "${PUBLISH:-false}" = "true" ]; then
+              echo ""
+              echo "The \`deploy\` job publishes this artifact to <$pages_url>."
+              echo ""
+              echo "### Install"
+              echo ""
+              echo '```sh'
+              echo "sudo install -d -m 0755 /etc/apt/keyrings"
+              echo "curl -fsSL $pages_url/killport.gpg | sudo tee /etc/apt/keyrings/killport.gpg > /dev/null"
+              echo "sudo chmod 0644 /etc/apt/keyrings/killport.gpg"
+              echo "echo \"deb [signed-by=/etc/apt/keyrings/killport.gpg] $pages_url stable main\" | sudo tee /etc/apt/sources.list.d/killport.list > /dev/null"
+              echo "sudo apt update && sudo apt install killport"
+              echo '```'
+              echo ""
+              echo "The armored copy of the signing key is published as \`killport.asc\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [resolve, build]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+      - name: Write deployment summary
+        if: always()
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PAGE_URL:-}" ]; then
+            echo "Deployment did not return a page URL; check the 'Deploy to GitHub Pages' step." >&2
+            exit 1
+          fi
+          base="${PAGE_URL%/}"
+          {
+            echo "## APT repository deployed"
+            echo ""
+            echo "- killport: \`${VERSION}\`"
+            echo "- URL: <${base}/>"
+            echo ""
+            echo "### Install"
+            echo ""
+            echo '```sh'
+            echo "sudo install -d -m 0755 /etc/apt/keyrings"
+            echo "curl -fsSL ${base}/killport.gpg | sudo tee /etc/apt/keyrings/killport.gpg > /dev/null"
+            echo "sudo chmod 0644 /etc/apt/keyrings/killport.gpg"
+            echo "echo \"deb [signed-by=/etc/apt/keyrings/killport.gpg] ${base} stable main\" | sudo tee /etc/apt/sources.list.d/killport.list > /dev/null"
+            echo "sudo apt update && sudo apt install killport"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

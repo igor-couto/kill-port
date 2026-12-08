@@ -158,6 +158,14 @@ jobs:
             done
           done
 
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.zip *.rpm *.deb > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Import signing key
         if: env.GPG_PRIVATE_KEY != ''
         run: |
@@ -169,7 +177,7 @@ jobs:
         if: env.GPG_PRIVATE_KEY != ''
         run: |
           set -euo pipefail
-          for file in dist/*.tar.gz dist/*.zip dist/*.rpm dist/*.deb; do
+          for file in dist/*.tar.gz dist/*.zip dist/*.rpm dist/*.deb dist/SHA256SUMS; do
             gpg --batch --yes --armor --detach-sign \
               --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" "$file"
           done
@@ -185,3 +193,41 @@ jobs:
               --title "$GITHUB_REF_NAME" \
               --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+  # Publishing is decoupled from building: the release above has already
+  # succeeded, so a registry outage, a missing credential or a moderation
+  # rejection can never make the GitHub Release itself fail. Each workflow is
+  # idempotent and skips versions that are already published (or already queued
+  # in moderation) with a warning in the job summary.
+  publish-chocolatey:
+    name: Publish to Chocolatey
+    needs: release
+    uses: ./.github/workflows/publish-chocolatey.yml
+    with:
+      version: ${{ github.ref_name }}
+      dry_run: false
+    secrets: inherit
+
+  publish-winget:
+    name: Publish to WinGet
+    needs: release
+    uses: ./.github/workflows/publish-winget.yml
+    with:
+      version: ${{ github.ref_name }}
+      dry_run: false
+    secrets: inherit
+
+  publish-apt:
+    name: Publish APT repository
+    needs: release
+    # The APT workflow deploys the signed repository as a GitHub Pages artifact,
+    # so that job needs the Pages/OIDC permissions on top of read-only contents.
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish-apt.yml
+    with:
+      version: ${{ github.ref_name }}
+      dry_run: false
+    secrets: inherit
