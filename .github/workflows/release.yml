@@ -38,7 +38,7 @@ jobs:
           - os: ubuntu-latest
             target: riscv64gc-unknown-linux-musl
             platform: linux-riscv64
-            cross: true
+            cross: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
@@ -71,6 +71,26 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cross
+
+      - name: Configure riscv64 musl build
+        if: matrix.target == 'riscv64gc-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # cross 0.2.5 has no riscv64 musl image entry and falls back to the
+          # host compiler. Rust ships self-contained musl objects for this
+          # target, so link the host build with the bundled rust-lld instead.
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          linker="$(rustc --print sysroot)/lib/rustlib/${host}/bin/rust-lld"
+          if [ ! -x "$linker" ]; then
+            echo "::error::rust-lld not found at $linker"
+            exit 1
+          fi
+          {
+            echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=$linker"
+            echo "RUSTFLAGS=-C target-feature=+crt-static"
+          } >> "$GITHUB_ENV"
+          echo "riscv64 musl will link with $linker"
 
       - name: Build with cross
         if: matrix.cross

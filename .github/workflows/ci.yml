@@ -88,7 +88,9 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: |
+            x86_64-unknown-linux-musl
+            riscv64gc-unknown-linux-musl
 
       - name: Build
         run: cargo build --release --locked --target x86_64-unknown-linux-musl
@@ -107,4 +109,29 @@ jobs:
             exit 1
           fi
           "$binary" --version
+          echo "$binary is statically linked"
+
+      - name: Build riscv64
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          linker="$(rustc --print sysroot)/lib/rustlib/${host}/bin/rust-lld"
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$linker" \
+          RUSTFLAGS="-C target-feature=+crt-static" \
+          cargo build --release --locked --target riscv64gc-unknown-linux-musl
+
+      - name: Verify riscv64 static linking
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/riscv64gc-unknown-linux-musl/release/killport"
+          if readelf -l "$binary" | grep -q 'INTERP'; then
+            echo "::error::$binary has a dynamic interpreter; musl builds must be static"
+            exit 1
+          fi
+          if readelf -d "$binary" | grep -q 'NEEDED'; then
+            echo "::error::$binary has dynamic library dependencies; musl builds must be static"
+            exit 1
+          fi
           echo "$binary is statically linked"
