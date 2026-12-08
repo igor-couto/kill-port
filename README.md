@@ -185,7 +185,7 @@ distribution regardless of its glibc version.
 On Linux, extract the archive and install the binary:
 
 ```console
-$ tar -xzf killport-0.1.0-linux-x86_64.tar.gz
+$ tar -xzf killport-0.2.0-linux-x86_64.tar.gz
 $ sudo install -m 0755 killport /usr/local/bin/killport
 ```
 
@@ -238,7 +238,7 @@ $ winget install IgorCouto.killport
 Releases also include RPM packages for x86_64, aarch64, and riscv64:
 
 ```console
-$ sudo rpm -U killport-0.1.0-1.x86_64.rpm
+$ sudo rpm -U killport-0.2.0-1.x86_64.rpm
 ```
 
 ### Debian and Ubuntu packages (single .deb)
@@ -246,7 +246,7 @@ $ sudo rpm -U killport-0.1.0-1.x86_64.rpm
 Releases also include `.deb` packages for amd64, arm64, and riscv64:
 
 ```console
-$ sudo apt install ./killport_0.1.0-1_amd64.deb
+$ sudo apt install ./killport_0.2.0-1_amd64.deb
 ```
 
 ### APT repository (Debian and Ubuntu)
@@ -277,7 +277,7 @@ When release signing is configured, every asset has a detached ASCII-armored
 signature:
 
 ```console
-$ gpg --verify killport-0.1.0-linux-x86_64.tar.gz.asc killport-0.1.0-linux-x86_64.tar.gz
+$ gpg --verify killport-0.2.0-linux-x86_64.tar.gz.asc killport-0.2.0-linux-x86_64.tar.gz
 ```
 
 ### Build from source
@@ -344,8 +344,8 @@ completion script.
 
 ## Releasing
 
-Pushing a tag whose name matches the current `Cargo.toml` version (`v0.1.0`
-for `0.1.0`) runs the release workflow. It builds every target, creates the
+Pushing a tag whose name matches the current `Cargo.toml` version (`v0.2.0`
+for `0.2.0`) runs the release workflow. It builds every target, creates the
 GitHub Release with the archives, RPM/DEB packages, `SHA256SUMS` and GPG
 signatures, and then publishes the version to Chocolatey, WinGet, and the APT
 repository. Publishing is idempotent and can be re-run or backfilled from the
