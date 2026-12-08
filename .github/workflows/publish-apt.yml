@@ -131,6 +131,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Install APT repository tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          # apt-ftparchive ships in apt-utils and is not part of the runner image.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils
+
       - name: Check that this ref contains the APT packaging
         shell: bash
         run: |

@@ -243,9 +243,15 @@ jobs:
           if ($winget) {
             $clientVersion = ((& winget --version) 2>&1 | Out-String).Trim()
             Write-Host "Validating with the WinGet client on this runner: $clientVersion"
-            & winget validate --manifest $env:MANIFEST_DIR --disable-interactivity
-            if ($LASTEXITCODE -ne 0) {
-              throw "winget validate failed with exit code $LASTEXITCODE"
+            $validateOutput = & winget validate --manifest $env:MANIFEST_DIR --disable-interactivity 2>&1
+            $validateExitCode = $LASTEXITCODE
+            $validateText = ($validateOutput | Out-String)
+            $validateText | Out-Host
+            # The client ships an older manifest schema than the manifests target,
+            # so it reports "succeeded with warnings" and returns a warning
+            # HRESULT. Warnings are expected here; only a real failure is fatal.
+            if ($validateExitCode -ne 0 -and $validateText -notmatch 'succeeded with warnings') {
+              throw "winget validate failed with exit code $validateExitCode"
             }
             $validationResult = "winget validate ($clientVersion)"
           } else {
