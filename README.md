@@ -150,6 +150,9 @@ builds, so a Rust toolchain is not required:
 | Windows x86_64 | `killport-<version>-windows-x86_64.zip` |
 | Windows aarch64 | `killport-<version>-windows-aarch64.zip` |
 
+Linux builds are statically linked against musl, so the same archive runs on any
+distribution regardless of its glibc version.
+
 On Linux, extract the archive and install the binary:
 
 ```console

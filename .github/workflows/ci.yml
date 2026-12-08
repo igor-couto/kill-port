@@ -77,3 +77,34 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+  musl:
+    name: Static musl build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Verify static linking
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/x86_64-unknown-linux-musl/release/killport"
+          if readelf -l "$binary" | grep -q 'INTERP'; then
+            echo "::error::$binary has a dynamic interpreter; musl builds must be static"
+            exit 1
+          fi
+          if readelf -d "$binary" | grep -q 'NEEDED'; then
+            echo "::error::$binary has dynamic library dependencies; musl builds must be static"
+            exit 1
+          fi
+          "$binary" --version
+          echo "$binary is statically linked"
