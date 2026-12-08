@@ -270,6 +270,10 @@ jobs:
           Write-Host "Validation result: $validationResult"
           "result=$validationResult" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+          # The runner turns a non-zero $LASTEXITCODE into a failed step even
+          # when the script handled it, so clear the warning code from winget.
+          $global:LASTEXITCODE = 0
+
       - name: Dry run - install and uninstall from the local manifest
         id: localtest
         if: steps.resolve.outputs.dry_run == 'true'
