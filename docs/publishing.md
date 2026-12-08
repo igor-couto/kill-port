@@ -128,10 +128,14 @@ intent, so code signing matters here too.
 1. One-time manual step (repository admin): **Settings → Pages → Build and
    deployment → Source: `GitHub Actions`**. A workflow running with
    `GITHUB_TOKEN` cannot create the Pages site.
-2. Run the publish workflow once for `0.1.0` (`dry_run=false`) — or let the next
-   release do it. It builds the signed repository from the `.deb` assets of every
+2. If the `github-pages` environment created by Pages restricts deployments to
+   `main`, add a tag policy for `v*` under **Settings → Environments →
+   github-pages → Deployment branches and tags**. Tag-triggered releases fail in
+   the deploy job without it.
+3. Run the publish workflow once with `dry_run=false` — or let the next release
+   do it. It builds the signed repository from the `.deb` assets of every
    published release, uploads it as a Pages artifact and deploys it.
-3. Users add the signed repository once (see the README install section) and
+4. Users add the signed repository once (see the README install section) and
    afterwards `apt update && apt install killport` just works.
 
 There is no `gh-pages` branch: GitHub Releases are the version store. Every run

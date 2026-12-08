@@ -149,9 +149,11 @@ cannot be automated safely:
 5. Run the workflow once (Actions → *Publish APT Repository* → *Run workflow*,
    `dry_run: false`) or publish the next release.
 
-Optionally add protection rules to the `github-pages` environment
-(*Settings → Environments → github-pages*) if deployments should require
-approval.
+The `github-pages` environment created when Pages is enabled allows only the
+`main` branch by default. Add a tag policy for `v*` (*Settings → Environments →
+github-pages → Deployment branches and tags*) so tag-triggered releases can
+deploy; otherwise the deploy job fails with "Tag ... is not allowed to deploy to
+github-pages". Optionally require approval for the environment as well.
 
 ### Credentials
 
