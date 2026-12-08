@@ -5,6 +5,7 @@ _arguments -s \
   '--json[Print machine-readable JSON instead of the text output]' \
   '--list[List every process listening on a TCP port and exit]' \
   '(-q --quiet)'{-q,--quiet}'[Print nothing on success; errors still go to standard error]' \
+  '--skip-protected[Skip protected processes and terminate the others]' \
   '--timeout[Seconds to wait for the port to close before forcing an exit]:seconds' \
   '(-h --help)'{-h,--help}'[Print help]' \
   '(-V --version)'{-V,--version}'[Print version]' \

@@ -78,6 +78,7 @@ $ killport --json --dry-run 3000
       ]
     }
   ],
+  "skipped": [],
   "stops": [],
   "free_ports": [],
   "busy_ports": [
@@ -99,7 +100,8 @@ $ killport --quiet 3000
 
 Nothing is printed on success; errors still go to standard error. `--quiet`
 cannot be combined with `--json` or `--list`. `--list` also rejects port
-arguments, `--dry-run`, and `--timeout`, because it never terminates anything.
+arguments, `--dry-run`, `--timeout`, and `--skip-protected`, because it never
+terminates anything.
 
 ### Other options
 
@@ -108,6 +110,7 @@ arguments, `--dry-run`, and `--timeout`, because it never terminates anything.
     --json            Print machine-readable JSON instead of the text output
     --list            List every process listening on a TCP port and exit
 -q, --quiet           Print nothing on success; errors still go to standard error
+    --skip-protected  Skip protected processes and terminate the others
     --timeout <SECS>  Seconds to wait for the port to close before forcing an exit
                       (0-3600) [default: 5]
 -h, --help            Print help
@@ -126,9 +129,13 @@ arguments, `--dry-run`, and `--timeout`, because it never terminates anything.
   calls `TerminateProcess` for each owning process. Termination is immediate.
 - If processes share a port (for example with `SO_REUSEPORT`), all of them are
   stopped.
-- The current process and Windows system processes (PID 0-4) are never
-  terminated. If a process binds a requested port during shutdown, it is left
+- The current process, PID 1 on Linux, and Windows system processes (PID 0-4)
+  are never terminated. By default a protected listener makes the command
+  refuse to run; `--skip-protected` leaves those processes alone and terminates
+  the others. If a process binds a requested port during shutdown, it is left
   alone and the command reports failure for that port.
+- Before signalling a process, `killport` re-checks its kernel start time, so a
+  PID that was reused between discovery and termination is never killed.
 - Linux hides file descriptors of other users' processes unless you have
   elevated privileges. If a requested port is in use but the owner cannot be
   inspected, the command fails rather than claiming the port is free. `--list`

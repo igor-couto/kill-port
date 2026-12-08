@@ -1,9 +1,12 @@
+use std::io;
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone)]
 pub struct Listener {
     pub pid: u32,
     pub process_name: Option<String>,
+    /// Kernel start time of the process, used to detect a reused PID.
+    pub start_time: Option<u64>,
     pub addresses: Vec<SocketAddr>,
 }
 
@@ -19,6 +22,17 @@ impl Listener {
     pub fn holds_port(&self, port: u16) -> bool {
         self.addresses.iter().any(|address| address.port() == port)
     }
+}
+
+/// Why a termination request did not reach the process.
+#[derive(Debug)]
+pub enum TerminationError {
+    /// The process no longer exists.
+    NotFound,
+    /// The PID now belongs to a different process than the one discovered.
+    IdentityChanged,
+    /// The identity could not be confirmed, or the signal itself failed.
+    Failed(io::Error),
 }
 
 #[cfg(target_os = "linux")]

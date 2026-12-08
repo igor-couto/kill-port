@@ -1,4 +1,4 @@
-use super::Listener;
+use super::{Listener, TerminationError};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -106,6 +106,7 @@ fn collect(ports: Option<&BTreeSet<u16>>, fail_closed: bool) -> io::Result<Vec<L
         .map(|(pid, addresses)| Listener {
             pid,
             process_name: process_name(pid),
+            start_time: process_start_time(pid),
             addresses: addresses.into_iter().collect(),
         })
         .collect();
@@ -205,16 +206,55 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_start_time(&stat)
+}
+
+/// Extracts field 22 (`starttime`) from a `/proc/<pid>/stat` line.
+///
+/// The second field is the command name in parentheses and may itself contain
+/// spaces and parentheses, so parsing starts after the last `)`.
+fn parse_start_time(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 pub fn is_system_pid(pid: u32) -> bool {
-    pid == 0
+    pid <= 1
 }
 
-pub fn terminate(pid: u32) -> io::Result<()> {
-    send_signal(pid, SIGTERM)
+pub fn terminate(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
+    verify_identity(pid, start_time)?;
+    send_signal(pid, SIGTERM).map_err(map_signal_error)
 }
 
-pub fn force_terminate(pid: u32) -> io::Result<()> {
-    send_signal(pid, SIGKILL)
+pub fn force_terminate(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
+    verify_identity(pid, start_time)?;
+    send_signal(pid, SIGKILL).map_err(map_signal_error)
+}
+
+fn verify_identity(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
+    let Some(expected) = start_time else {
+        return Ok(());
+    };
+
+    match process_start_time(pid) {
+        Some(current) if current == expected => Ok(()),
+        Some(_) => Err(TerminationError::IdentityChanged),
+        None if Path::new(&format!("/proc/{pid}")).exists() => Err(TerminationError::Failed(
+            io::Error::other("could not verify the process identity"),
+        )),
+        None => Err(TerminationError::NotFound),
+    }
+}
+
+fn map_signal_error(error: io::Error) -> TerminationError {
+    if error.kind() == io::ErrorKind::NotFound {
+        TerminationError::NotFound
+    } else {
+        TerminationError::Failed(error)
+    }
 }
 
 fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
@@ -344,5 +384,41 @@ mod tests {
         assert_eq!(socket_inode(Path::new("socket:[1234]")), Some(1234));
         assert_eq!(socket_inode(Path::new("/tmp/file")), None);
         assert_eq!(socket_inode(Path::new("socket:[nope]")), None);
+    }
+
+    #[test]
+    fn parses_process_start_time() {
+        fn stat_line(comm: &str, start_time: u64) -> String {
+            format!("123 ({comm}) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 {start_time} 0 0")
+        }
+
+        assert_eq!(parse_start_time(&stat_line("node", 4242)), Some(4242));
+        assert_eq!(parse_start_time(&stat_line("a b (c)", 777)), Some(777));
+        assert_eq!(parse_start_time("garbage"), None);
+        assert_eq!(parse_start_time("1 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn protects_pid_one() {
+        assert!(is_system_pid(0));
+        assert!(is_system_pid(1));
+        assert!(!is_system_pid(2));
+    }
+
+    #[test]
+    fn verifies_process_identity() {
+        let pid = std::process::id();
+        let start = process_start_time(pid).expect("current process stat should be readable");
+
+        assert!(verify_identity(pid, Some(start)).is_ok());
+        assert!(matches!(
+            verify_identity(pid, Some(start + 1)),
+            Err(TerminationError::IdentityChanged)
+        ));
+        assert!(verify_identity(pid, None).is_ok());
+        assert!(matches!(
+            verify_identity(u32::MAX, Some(1)),
+            Err(TerminationError::NotFound)
+        ));
     }
 }

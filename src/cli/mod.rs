@@ -13,6 +13,7 @@ pub struct Options {
     pub json: bool,
     pub quiet: bool,
     pub list: bool,
+    pub skip_protected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ where
     let mut json = false;
     let mut quiet = false;
     let mut list = false;
+    let mut skip_protected = false;
     let mut positional_only = false;
 
     while let Some(raw_arg) = args.next() {
@@ -105,6 +107,7 @@ where
                     FlagId::Json => json = true,
                     FlagId::List => list = true,
                     FlagId::Quiet => quiet = true,
+                    FlagId::SkipProtected => skip_protected = true,
                     FlagId::Timeout => {
                         let value = value
                             .ok_or_else(|| "option '--timeout' requires a value".to_string())?;
@@ -138,6 +141,9 @@ where
         if quiet {
             return Err("option '--quiet' cannot be used with '--list'".to_string());
         }
+        if skip_protected {
+            return Err("option '--skip-protected' cannot be used with '--list'".to_string());
+        }
     } else if ports.is_empty() {
         return Err("missing required argument '<PORT>'".to_string());
     }
@@ -149,6 +155,7 @@ where
         json,
         quiet,
         list,
+        skip_protected,
     }))
 }
 
@@ -231,6 +238,7 @@ mod tests {
                 json: false,
                 quiet: false,
                 list: false,
+                skip_protected: false,
             }
         );
     }
@@ -309,6 +317,7 @@ mod tests {
         assert!(parse_args(&["--list", "--dry-run"]).is_err());
         assert!(parse_args(&["--list", "--timeout", "5"]).is_err());
         assert!(parse_args(&["--list", "--quiet"]).is_err());
+        assert!(parse_args(&["--list", "--skip-protected"]).is_err());
         assert!(parse_args(&["--quiet", "--json", "3000"]).is_err());
     }
 
@@ -335,6 +344,12 @@ mod tests {
     }
 
     #[test]
+    fn parses_skip_protected() {
+        let options = run_options(&["--skip-protected", "3000"]);
+        assert!(options.skip_protected);
+    }
+
+    #[test]
     fn help_and_version_do_not_require_a_port() {
         assert_eq!(parse_args(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_args(&["-V"]), Ok(Command::Version));
@@ -348,6 +363,7 @@ mod tests {
         assert!(help.contains("--json"));
         assert!(help.contains("--list"));
         assert!(help.contains("--quiet"));
+        assert!(help.contains("--skip-protected"));
         assert!(help.contains("SIGTERM"));
         assert!(help.contains("Exit codes:"));
     }

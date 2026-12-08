@@ -156,6 +156,7 @@ fn dry_run_json_describes_listeners() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"mode\": \"dry_run\""), "{stdout}");
+    assert!(stdout.contains("\"skipped\": []"), "{stdout}");
     assert!(
         stdout.contains(&format!("\"pid\": {}", holder.0.id())),
         "{stdout}"
@@ -182,6 +183,22 @@ fn quiet_kills_without_output() {
         output.stdout.is_empty(),
         "quiet mode printed: {}",
         String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(wait_for_exit(&mut holder.0, WAIT));
+}
+
+#[test]
+fn skip_protected_still_terminates_normal_targets() {
+    let port = reserve_port();
+    let mut holder = ChildGuard::spawn(&[port]);
+    wait_until_listening(port).unwrap_or_else(|error| panic!("helper did not listen: {error}"));
+
+    let output = run_cli(&["--skip-protected", &port.to_string()]);
+    assert!(
+        output.status.success(),
+        "kill failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(wait_for_exit(&mut holder.0, WAIT));
 }
@@ -230,6 +247,7 @@ fn rejects_invalid_usage_with_exit_code_two() {
         &["--list", "--dry-run"][..],
         &["--list", "--timeout", "5"][..],
         &["--list", "--quiet"][..],
+        &["--list", "--skip-protected"][..],
         &["--quiet", "--json", "3000"][..],
         &["3005-3000"][..],
     ] {

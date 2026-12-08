@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-use super::Listener;
+use super::{Listener, TerminationError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_void, OsString};
 use std::io;
@@ -58,6 +58,20 @@ extern "system" {
         exe_name: *mut u16,
         size: *mut Dword,
     ) -> Bool;
+    fn GetProcessTimes(
+        process: Handle,
+        creation_time: *mut FileTime,
+        exit_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
+    ) -> Bool;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
 }
 
 struct OwnedHandle(Handle);
@@ -97,10 +111,14 @@ fn collect(ports: Option<&BTreeSet<u16>>) -> io::Result<Vec<Listener>> {
 
     Ok(addresses_by_pid
         .into_iter()
-        .map(|(pid, addresses)| Listener {
-            pid,
-            process_name: process_name(pid),
-            addresses: addresses.into_iter().collect(),
+        .map(|(pid, addresses)| {
+            let info = process_info(pid);
+            Listener {
+                pid,
+                process_name: info.name,
+                start_time: info.start_time,
+                addresses: addresses.into_iter().collect(),
+            }
         })
         .collect())
 }
@@ -273,13 +291,31 @@ fn open_process(access: u32, pid: u32) -> io::Result<OwnedHandle> {
     Ok(OwnedHandle(handle))
 }
 
-fn process_name(pid: u32) -> Option<String> {
-    let handle = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid).ok()?;
+struct ProcessInfo {
+    name: Option<String>,
+    start_time: Option<u64>,
+}
+
+fn process_info(pid: u32) -> ProcessInfo {
+    let Ok(process) = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid) else {
+        return ProcessInfo {
+            name: None,
+            start_time: None,
+        };
+    };
+
+    ProcessInfo {
+        name: query_name(&process),
+        start_time: process_start_time(process.0),
+    }
+}
+
+fn query_name(process: &OwnedHandle) -> Option<String> {
     let mut buffer = vec![0u16; 32_768];
     let mut length = buffer.len() as u32;
 
     // SAFETY: buffer is writable for length UTF-16 units.
-    if unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
         return None;
     }
 
@@ -291,23 +327,64 @@ fn process_name(pid: u32) -> Option<String> {
         .or_else(|| Some(path.to_string_lossy().into_owned()))
 }
 
+fn process_start_time(process: Handle) -> Option<u64> {
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+
+    // SAFETY: the handle was opened with PROCESS_QUERY_LIMITED_INFORMATION and
+    // all four FILETIME pointers are valid for writes.
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+
+    Some((u64::from(creation.high) << 32) | u64::from(creation.low))
+}
+
 pub fn is_system_pid(pid: u32) -> bool {
     pid <= 4
 }
 
-pub fn terminate(pid: u32) -> io::Result<()> {
-    let process = open_process(PROCESS_TERMINATE, pid)?;
+pub fn terminate(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
+    let process = open_for_termination(pid, start_time.is_some())?;
+
+    if let Some(expected) = start_time {
+        match process_start_time(process.0) {
+            Some(current) if current == expected => {}
+            Some(_) => return Err(TerminationError::IdentityChanged),
+            None => {
+                return Err(TerminationError::Failed(io::Error::other(
+                    "could not verify the process identity",
+                )))
+            }
+        }
+    }
 
     // SAFETY: the handle was opened with PROCESS_TERMINATE and is valid for
     // this call.
     if unsafe { TerminateProcess(process.0, 1) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(TerminationError::Failed(io::Error::last_os_error()));
     }
     Ok(())
 }
 
-pub fn force_terminate(pid: u32) -> io::Result<()> {
-    terminate(pid)
+pub fn force_terminate(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
+    terminate(pid, start_time)
+}
+
+fn open_for_termination(pid: u32, verify: bool) -> Result<OwnedHandle, TerminationError> {
+    let access = if verify {
+        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        PROCESS_TERMINATE
+    };
+
+    match open_process(access, pid) {
+        Ok(process) => Ok(process),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(TerminationError::NotFound),
+        Err(error) => Err(TerminationError::Failed(error)),
+    }
 }
 
 #[cfg(test)]
@@ -407,5 +484,19 @@ mod tests {
         assert!(is_system_pid(0));
         assert!(is_system_pid(4));
         assert!(!is_system_pid(42));
+    }
+
+    #[test]
+    fn detects_a_reused_pid() {
+        let pid = std::process::id();
+        let info = process_info(pid);
+        assert!(
+            info.start_time.is_some(),
+            "own process should expose a start time"
+        );
+        assert!(matches!(
+            terminate(pid, Some(0)),
+            Err(TerminationError::IdentityChanged)
+        ));
     }
 }

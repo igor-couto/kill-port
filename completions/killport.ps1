@@ -14,6 +14,7 @@ Register-ArgumentCompleter -Native -CommandName killport -ScriptBlock {
         '--list',
         '-q',
         '--quiet',
+        '--skip-protected',
         '--timeout',
         '-h',
         '--help',

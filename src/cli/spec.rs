@@ -34,6 +34,7 @@ pub(crate) enum FlagId {
     Json,
     List,
     Quiet,
+    SkipProtected,
     Timeout,
     Help,
     Version,
@@ -91,6 +92,13 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "quiet",
         value: None,
         help: "Print nothing on success; errors still go to standard error",
+    },
+    FlagSpec {
+        id: FlagId::SkipProtected,
+        short: None,
+        long: "skip-protected",
+        value: None,
+        help: "Skip protected processes and terminate the others",
     },
     FlagSpec {
         id: FlagId::Timeout,

@@ -88,6 +88,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &[],
+                        skipped: &[],
                         stops: &[],
                         free: &BTreeSet::new(),
                         busy: &BTreeSet::new(),
@@ -113,6 +114,7 @@ fn execute_kill(options: &Options) -> u8 {
                     mode: "kill",
                     requested,
                     listeners: &listeners,
+                    skipped: &[],
                     stops: &[],
                     free: requested,
                     busy: &BTreeSet::new(),
@@ -144,6 +146,7 @@ fn execute_kill(options: &Options) -> u8 {
                     mode: "dry_run",
                     requested,
                     listeners: &listeners,
+                    skipped: &[],
                     stops: &[],
                     free: &free,
                     busy: &busy,
@@ -158,31 +161,68 @@ fn execute_kill(options: &Options) -> u8 {
         return 0;
     }
 
-    if let Some((pid, reason)) = protected_target(&listeners) {
-        let message = format!("refusing to terminate PID {pid} because {reason}");
-        if options.json {
-            println!(
-                "{}",
-                json::render(&report_value(&Report {
-                    mode: "kill",
-                    requested,
-                    listeners: &listeners,
-                    stops: &[],
-                    free: &free,
-                    busy: &busy,
-                    replaced: &BTreeSet::new(),
-                    error: Some(&message),
-                }))
-            );
-        } else {
-            eprintln!("error: {message}.");
+    let protected = protected_targets(&listeners);
+    if let Some((pid, reason)) = protected.first().copied() {
+        if !options.skip_protected {
+            let message = format!("refusing to terminate PID {pid} because {reason}");
+            if options.json {
+                println!(
+                    "{}",
+                    json::render(&report_value(&Report {
+                        mode: "kill",
+                        requested,
+                        listeners: &listeners,
+                        skipped: &[],
+                        stops: &[],
+                        free: &free,
+                        busy: &busy,
+                        replaced: &BTreeSet::new(),
+                        error: Some(&message),
+                    }))
+                );
+            } else {
+                eprintln!("error: {message}.");
+            }
+            return 1;
         }
-        return 1;
     }
 
-    let targets: BTreeSet<u32> = listeners.iter().map(|listener| listener.pid).collect();
+    let identities: BTreeMap<u32, Option<u64>> = listeners
+        .iter()
+        .map(|listener| (listener.pid, listener.start_time))
+        .collect();
+    let protected_pids: BTreeSet<u32> = protected.iter().map(|(pid, _)| *pid).collect();
+    let protected_identities: BTreeMap<u32, Option<u64>> = listeners
+        .iter()
+        .filter(|listener| protected_pids.contains(&listener.pid))
+        .map(|listener| (listener.pid, listener.start_time))
+        .collect();
+    let targets: BTreeSet<u32> = identities
+        .keys()
+        .copied()
+        .filter(|pid| !protected_pids.contains(pid))
+        .collect();
+
     let streaming = !options.quiet && !options.json;
     let mut stops: Vec<StopResult> = Vec::new();
+    let mut skipped: Vec<SkippedTarget> = Vec::new();
+
+    if options.skip_protected {
+        for (pid, reason) in &protected {
+            let name = listener_name(&listeners, *pid).to_string();
+            if streaming {
+                println!(
+                    "Skipping PID {pid} ({}) because {reason}.",
+                    display_name(&name)
+                );
+            }
+            skipped.push(SkippedTarget {
+                pid: *pid,
+                name,
+                reason,
+            });
+        }
+    }
 
     for pid in &targets {
         let name = listener_name(&listeners, *pid).to_string();
@@ -191,7 +231,10 @@ fn execute_kill(options: &Options) -> u8 {
             let _ = io::stdout().flush();
         }
 
-        let outcome = classify(platform::terminate(*pid));
+        let outcome = classify(platform::terminate(
+            *pid,
+            identities.get(pid).copied().flatten(),
+        ));
         if streaming {
             println!("{}", outcome.label());
         }
@@ -248,7 +291,10 @@ fn execute_kill(options: &Options) -> u8 {
                 let _ = io::stdout().flush();
             }
 
-            let outcome = classify(platform::force_terminate(*pid));
+            let outcome = classify(platform::force_terminate(
+                *pid,
+                identities.get(pid).copied().flatten(),
+            ));
             if streaming {
                 println!("{}", outcome.label());
             }
@@ -272,6 +318,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        skipped: &skipped,
                         stops: &stops,
                         free: requested,
                         busy: &BTreeSet::new(),
@@ -290,6 +337,10 @@ fn execute_kill(options: &Options) -> u8 {
         } => {
             let busy = held_ports(&remaining);
             let free: BTreeSet<u16> = requested.difference(&busy).copied().collect();
+            let replaced: BTreeSet<u16> = replaced
+                .into_iter()
+                .filter(|port| !held_by_protected(*port, &remaining, &protected_identities))
+                .collect();
 
             if options.json {
                 println!(
@@ -298,6 +349,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        skipped: &skipped,
                         stops: &stops,
                         free: &free,
                         busy: &busy,
@@ -310,7 +362,14 @@ fn execute_kill(options: &Options) -> u8 {
                     println!("{}", now_free_message(&free));
                 }
                 for port in &busy {
-                    if replaced.contains(port) {
+                    if let Some(listener) = remaining.iter().find(|listener| {
+                        listener.holds_port(*port) && has_identity(listener, &protected_identities)
+                    }) {
+                        eprintln!(
+                            "error: port {port} is still in use (held by protected PID {})",
+                            listener.pid
+                        );
+                    } else if replaced.contains(port) {
                         eprintln!(
                             "error: port {port} was claimed by another process after termination \
                              began; it was left running"
@@ -337,6 +396,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        skipped: &skipped,
                         stops: &stops,
                         free: &BTreeSet::new(),
                         busy: &BTreeSet::new(),
@@ -428,16 +488,47 @@ fn listener_name(listeners: &[Listener], pid: u32) -> &str {
         .unwrap_or("unknown")
 }
 
-fn protected_target(listeners: &[Listener]) -> Option<(u32, &'static str)> {
+fn protected_targets(listeners: &[Listener]) -> Vec<(u32, &'static str)> {
+    let mut seen = BTreeSet::new();
+    let mut protected = Vec::new();
+
     for listener in listeners {
-        if listener.pid == process::id() {
-            return Some((listener.pid, "it is the current process"));
-        }
-        if platform::is_system_pid(listener.pid) {
-            return Some((listener.pid, "it is a critical system process"));
+        let reason = if listener.pid == process::id() {
+            Some("it is the current process")
+        } else if platform::is_system_pid(listener.pid) {
+            Some("it is a critical system process")
+        } else {
+            None
+        };
+
+        if let Some(reason) = reason {
+            if seen.insert(listener.pid) {
+                protected.push((listener.pid, reason));
+            }
         }
     }
-    None
+
+    protected
+}
+
+/// Whether a freshly discovered listener still belongs to the process that was
+/// originally selected, based on the PID *and* the kernel start time.
+fn has_identity(listener: &Listener, identities: &BTreeMap<u32, Option<u64>>) -> bool {
+    match identities.get(&listener.pid) {
+        Some(Some(expected)) => listener.start_time == Some(*expected),
+        Some(None) => true,
+        None => false,
+    }
+}
+
+fn held_by_protected(
+    port: u16,
+    listeners: &[Listener],
+    protected: &BTreeMap<u32, Option<u64>>,
+) -> bool {
+    listeners
+        .iter()
+        .any(|listener| listener.holds_port(port) && has_identity(listener, protected))
 }
 
 fn held_ports(listeners: &[Listener]) -> BTreeSet<u16> {
@@ -494,9 +585,17 @@ struct StopResult {
 }
 
 #[derive(Debug)]
+struct SkippedTarget {
+    pid: u32,
+    name: String,
+    reason: &'static str,
+}
+
+#[derive(Debug)]
 enum StopOutcome {
     Stopped,
     AlreadyExited,
+    IdentityChanged,
     Failed(io::Error),
 }
 
@@ -505,6 +604,7 @@ impl StopOutcome {
         match self {
             Self::Stopped => "ok",
             Self::AlreadyExited => "process already exited",
+            Self::IdentityChanged => "PID was reused; skipped",
             Self::Failed(_) => "failed",
         }
     }
@@ -513,6 +613,7 @@ impl StopOutcome {
         match self {
             Self::Stopped => "stopped",
             Self::AlreadyExited => "already_exited",
+            Self::IdentityChanged => "pid_reused",
             Self::Failed(_) => "failed",
         }
     }
@@ -525,11 +626,12 @@ impl StopOutcome {
     }
 }
 
-fn classify(result: io::Result<()>) -> StopOutcome {
+fn classify(result: Result<(), platform::TerminationError>) -> StopOutcome {
     match result {
         Ok(()) => StopOutcome::Stopped,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => StopOutcome::AlreadyExited,
-        Err(error) => StopOutcome::Failed(error),
+        Err(platform::TerminationError::NotFound) => StopOutcome::AlreadyExited,
+        Err(platform::TerminationError::IdentityChanged) => StopOutcome::IdentityChanged,
+        Err(platform::TerminationError::Failed(error)) => StopOutcome::Failed(error),
     }
 }
 
@@ -615,6 +717,7 @@ struct Report<'a> {
     mode: &'static str,
     requested: &'a BTreeSet<u16>,
     listeners: &'a [Listener],
+    skipped: &'a [SkippedTarget],
     stops: &'a [StopResult],
     free: &'a BTreeSet<u16>,
     busy: &'a BTreeSet<u16>,
@@ -628,6 +731,7 @@ fn report_value(report: &Report<'_>) -> Value {
         ("mode", Value::String(report.mode.to_string())),
         ("requested_ports", ports_value(report.requested)),
         ("listeners", listeners_value(report.listeners)),
+        ("skipped", skipped_value(report.skipped)),
         ("stops", stops_value(report.stops)),
         ("free_ports", ports_value(report.free)),
         ("busy_ports", ports_value(report.busy)),
@@ -713,6 +817,21 @@ fn stops_value(stops: &[StopResult]) -> Value {
     )
 }
 
+fn skipped_value(skipped: &[SkippedTarget]) -> Value {
+    Value::Array(
+        skipped
+            .iter()
+            .map(|target| {
+                Value::Object(vec![
+                    ("pid", Value::Number(u64::from(target.pid))),
+                    ("process", Value::String(target.name.clone())),
+                    ("reason", Value::String(target.reason.to_string())),
+                ])
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,6 +841,7 @@ mod tests {
         Listener {
             pid,
             process_name: name.map(str::to_string),
+            start_time: None,
             addresses: vec![address.parse::<SocketAddr>().unwrap()],
         }
     }
@@ -744,9 +864,37 @@ mod tests {
     fn protects_the_current_process() {
         let current = listener(process::id(), Some("killport"), "127.0.0.1:3000");
         assert_eq!(
-            protected_target(&[current]),
-            Some((process::id(), "it is the current process"))
+            protected_targets(&[current]),
+            vec![(process::id(), "it is the current process")]
         );
+    }
+
+    #[test]
+    fn deduplicates_protected_targets() {
+        let system_pid = if platform::is_system_pid(1) { 1 } else { 4 };
+        let listeners = vec![
+            listener(system_pid, Some("system"), "127.0.0.1:3000"),
+            listener(system_pid, Some("system"), "[::1]:3000"),
+        ];
+        assert_eq!(protected_targets(&listeners).len(), 1);
+    }
+
+    #[test]
+    fn matches_identity_by_pid_and_start_time() {
+        let mut process = listener(7, Some("node"), "127.0.0.1:3000");
+        process.start_time = Some(100);
+
+        let mut identities = BTreeMap::new();
+        identities.insert(7, Some(100));
+        assert!(has_identity(&process, &identities));
+
+        identities.insert(7, Some(200));
+        assert!(!has_identity(&process, &identities));
+
+        identities.insert(7, None);
+        assert!(has_identity(&process, &identities));
+
+        assert!(!has_identity(&process, &BTreeMap::new()));
     }
 
     #[test]
@@ -764,6 +912,7 @@ mod tests {
         let listener = Listener {
             pid: 7,
             process_name: Some("node".to_string()),
+            start_time: None,
             addresses: vec![
                 "127.0.0.1:3000".parse().unwrap(),
                 "[::1]:3000".parse().unwrap(),
@@ -803,10 +952,16 @@ mod tests {
             forced: false,
         }];
         let requested = ports(&[3000]);
+        let skipped = vec![SkippedTarget {
+            pid: 9,
+            name: "system".to_string(),
+            reason: "it is a critical system process",
+        }];
         let value = report_value(&Report {
             mode: "kill",
             requested: &requested,
             listeners: &listeners,
+            skipped: &skipped,
             stops: &stops,
             free: &requested,
             busy: &BTreeSet::new(),
@@ -818,5 +973,6 @@ mod tests {
         assert!(rendered.contains("\"mode\": \"kill\""));
         assert!(rendered.contains("\"pid\": 7"));
         assert!(rendered.contains("\"result\": \"stopped\""));
+        assert!(rendered.contains("\"reason\": \"it is a critical system process\""));
     }
 }

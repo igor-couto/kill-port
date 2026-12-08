@@ -22,7 +22,14 @@ or a comma-separated list such as
 .BR 3000,5173 .
 .PP
 Every process that shares a port is stopped.
-The current process and critical system processes are never terminated.
+The current process, PID 1 on Linux, and PIDs 0\-4 on Windows are protected.
+By default a protected listener makes the command refuse to run, while
+.B \-\-skip\-protected
+leaves it alone and terminates the others.
+Before signalling a process,
+.B killport
+re\-checks its kernel start time, so a process that reused the PID is never
+terminated.
 If another process claims a port after termination begins, it is left running
 and the command reports failure.
 .PP
@@ -57,6 +64,9 @@ List every process listening on a TCP port and exit.
 .TP
 .BR \-q ", " \-\-quiet
 Print nothing on success; errors still go to standard error.
+.TP
+.BR \-\-skip\-protected
+Skip protected processes instead of refusing to run.
 .TP
 .BR \-\-timeout " " \fISECS\fR
 Seconds to wait for the port to close before forcing an exit
