@@ -1,5 +1,8 @@
 /target/
 
+# Local staging for the release packaging commands.
+/build/
+
 # Python bytecode from the local packaging helpers/tests.
 __pycache__/
 *.pyc

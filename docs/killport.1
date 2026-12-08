@@ -1,0 +1,129 @@
+.TH KILLPORT 1 "2026-12-08" "killport" "User Commands"
+.SH NAME
+killport \- Free a TCP port by terminating the processes listening on it.
+.SH SYNOPSIS
+.B killport
+.RB [ OPTIONS ]
+.I <PORT>
+.SH DESCRIPTION
+.B killport
+finds every process that owns a listening TCP socket on
+.I <PORT>
+and terminates it.
+Only TCP sockets in the listening state are considered, for both IPv4 and IPv6.
+When the port has no listener the command exits successfully, which makes it
+safe to use in scripts.
+.PP
+Every process that shares the port is stopped.
+The current process and critical system processes are never terminated.
+If another process claims the port after termination begins, it is left running
+and the command reports failure.
+.PP
+On Linux, file descriptors of processes owned by another user are hidden unless
+the command runs with elevated privileges.
+If the port is in use but its owner cannot be inspected,
+.B killport
+fails instead of claiming that the port is free.
+.SH ARGUMENTS
+.TP
+.B <PORT>
+TCP port to free (1\-65535).
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-dry\-run
+List matching processes without terminating them.
+.TP
+.BR \-\-timeout " " \fISECS\fR
+Seconds to wait for the port to close before forcing an exit
+(0\-3600, default 5).
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print version.
+.SH "EXIT STATUS"
+.TP
+.B 0
+The port is free, or a dry run completed successfully.
+.TP
+.B 1
+The port could not be freed, discovery failed, or a process could not be
+terminated.
+.TP
+.B 2
+Invalid command-line usage.
+.SH EXAMPLES
+Free TCP port 3000:
+.PP
+.RS 4
+.nf
+killport 3000
+.fi
+.RE
+.PP
+Preview what would be terminated without stopping anything:
+.PP
+.RS 4
+.nf
+killport \-\-dry\-run 3000
+.fi
+.RE
+.PP
+Wait fifteen seconds for a graceful shutdown before forcing it:
+.PP
+.RS 4
+.nf
+killport \-\-timeout 15 3000
+.fi
+.RE
+.PP
+Force an immediate exit:
+.PP
+.RS 4
+.nf
+killport \-\-timeout=0 3000
+.fi
+.RE
+.SH "PLATFORM NOTES"
+On Linux,
+.B killport
+reads the listening sockets from
+.I /proc/net/tcp
+and
+.IR /proc/net/tcp6 ,
+maps socket inodes to processes through
+.IR /proc/<pid>/fd ,
+and sends
+.B SIGTERM
+first.
+It escalates to
+.B SIGKILL
+when the port is still held after the timeout.
+.PP
+On Windows,
+.B killport
+reads the TCP listener table with
+.B GetExtendedTcpTable
+and calls
+.B TerminateProcess
+for each owning process, so termination is immediate.
+.SH FILES
+.TP
+.I /proc/net/tcp
+IPv4 socket table on Linux.
+.TP
+.I /proc/net/tcp6
+IPv6 socket table on Linux.
+.TP
+.I /proc/<pid>/fd
+Open file descriptors of a process on Linux, used to map sockets to processes.
+.TP
+.I /proc/<pid>/comm
+Process name shown in the output on Linux.
+.SH "SEE ALSO"
+.BR ss (8),
+.BR fuser (1),
+.BR lsof (8),
+.BR kill (1),
+.BR taskkill (1)

@@ -2,3 +2,8 @@
 *.sh text eol=lf
 # PowerShell scripts are consumed by Windows PowerShell 5.1; CRLF is conventional.
 *.ps1 text eol=crlf
+# The man page and the non-PowerShell completion scripts ship on Linux.
+*.1 text eol=lf
+completions/killport.bash text eol=lf
+completions/_killport text eol=lf
+completions/killport.fish text eol=lf

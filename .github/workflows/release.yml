@@ -87,10 +87,12 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           name="killport-${version}-${{ matrix.platform }}"
-          mkdir -p dist staging
+          mkdir -p dist staging/completions
           cp "target/${{ matrix.target }}/release/killport" staging/
-          cp LICENSE staging/
-          tar -czf "dist/${name}.tar.gz" -C staging killport LICENSE
+          cp LICENSE docs/killport.1 staging/
+          cp completions/killport.bash completions/_killport \
+            completions/killport.fish completions/killport.ps1 staging/completions/
+          tar -czf "dist/${name}.tar.gz" -C staging killport LICENSE killport.1 completions
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -98,9 +100,10 @@ jobs:
         run: |
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
           $name = "killport-$version-${{ matrix.platform }}"
-          New-Item -ItemType Directory -Force dist, staging | Out-Null
+          New-Item -ItemType Directory -Force dist, staging, staging/completions | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/killport.exe" staging
           Copy-Item LICENSE staging
+          Copy-Item completions/* staging/completions/
           Compress-Archive -Path staging/* -DestinationPath "dist/$name.zip"
 
       - name: Upload artifacts
@@ -133,7 +136,11 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
+          mkdir -p dist build
+
+          # Packages ship a compressed man page, as Debian and RPM conventions
+          # expect. -n keeps the gzip header free of timestamps.
+          gzip -9 -n -c docs/killport.1 > build/killport.1.gz
 
           for arch in x86_64 aarch64 riscv64; do
             rm -rf "pkg-${arch}"
@@ -144,6 +151,7 @@ jobs:
             sed -e "s|__VERSION__|${version}|g" \
                 -e "s|__ARCH__|${arch}|g" \
                 -e "s|__BINARY__|/work/pkg-${arch}/killport|g" \
+                -e "s|__MANPAGE__|/work/build/killport.1.gz|g" \
                 .github/nfpm.yaml > "nfpm-${arch}.yaml"
 
             for packager in rpm deb; do

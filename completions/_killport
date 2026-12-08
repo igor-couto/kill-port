@@ -1,0 +1,8 @@
+#compdef killport
+
+_arguments -s \
+  '(-n --dry-run)'{-n,--dry-run}'[List matching processes without terminating them]' \
+  '--timeout[Seconds to wait for the port to close before forcing an exit]:seconds' \
+  '(-h --help)'{-h,--help}'[Print help]' \
+  '(-V --version)'{-V,--version}'[Print version]' \
+  '1:port:'

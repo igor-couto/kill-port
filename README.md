@@ -89,6 +89,32 @@ $ sudo install -m 0755 killport /usr/local/bin/killport
 On Windows, extract the ZIP and copy `killport.exe` to a directory on your
 `PATH`.
 
+### Man page and shell completions
+
+Linux archives also contain the `killport.1` man page and completion scripts for
+bash, zsh, fish, and PowerShell. The `.deb` and `.rpm` packages install them
+under `/usr/share`, so `man killport` and tab completion work right after
+installation.
+
+For an archive install, copy them to the matching directories:
+
+```console
+$ sudo install -m 0644 killport.1 /usr/local/share/man/man1/
+$ man killport
+
+$ install -D -m 0644 completions/killport.bash ~/.local/share/bash-completion/completions/killport
+$ install -D -m 0644 completions/_killport ~/.zsh/completions/_killport
+$ install -D -m 0644 completions/killport.fish ~/.config/fish/completions/killport.fish
+```
+
+Zsh only reads `~/.zsh/completions` if that directory is on `$fpath`, so add
+`fpath=(~/.zsh/completions $fpath)` before `compinit` in `~/.zshrc`. On Windows,
+dot-source `completions\killport.ps1` from your PowerShell profile:
+
+```powershell
+. "$HOME\Documents\PowerShell\completions\killport.ps1"
+```
+
 ### Chocolatey (Windows)
 
 If you use [Chocolatey](https://chocolatey.org/), install from an elevated
@@ -204,6 +230,14 @@ The integration test spawns a helper process that owns a real TCP listener,
 then runs the CLI against it. The test suite therefore runs on both supported
 operating systems without any external tools. GitHub Actions runs the same
 checks on Ubuntu and Windows.
+
+The command-line surface lives in [src/cli/spec.rs](src/cli/spec.rs): the flag
+table there drives both parsing and `--help`. The test suite also checks
+[docs/killport.1](docs/killport.1) and every script under `completions/` against
+that table, so adding or removing a flag means updating the man page and the
+four completion scripts as well; `cargo test` reports exactly what is out of
+date. CI additionally renders the man page with `groff` and parses each
+completion script.
 
 ## Releasing
 

@@ -1,8 +1,8 @@
+mod spec;
+
+use spec::{FlagId, DEFAULT_TIMEOUT_SECS, FLAGS, MAX_TIMEOUT_SECS};
 use std::ffi::OsString;
 use std::time::Duration;
-
-const DEFAULT_TIMEOUT_SECS: u64 = 5;
-const MAX_TIMEOUT_SECS: u64 = 3_600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -19,39 +19,11 @@ pub enum Command {
 }
 
 pub fn help() -> String {
-    format!(
-        "\
-Kill all processes listening on a TCP port.
-
-Usage:
-  killport [OPTIONS] <PORT>
-
-Arguments:
-  <PORT>  TCP port to free (1-65535)
-
-Options:
-  -n, --dry-run         List matching processes without terminating them
-      --timeout <SECS>  Seconds to wait for the port to close before forcing an exit \
-(0-{max}) [default: {default}]
-  -h, --help            Print help
-  -V, --version         Print version
-
-Linux sends SIGTERM first and escalates to SIGKILL after the timeout. Windows
-terminates matching processes immediately. Only TCP listener sockets are
-considered.
-
-Exit codes:
-  0  The port is free
-  1  The port could not be freed
-  2  Invalid command-line usage
-",
-        max = MAX_TIMEOUT_SECS,
-        default = DEFAULT_TIMEOUT_SECS
-    )
+    spec::render_help()
 }
 
 pub fn version() -> String {
-    format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+    format!("{} {}", spec::NAME, env!("CARGO_PKG_VERSION"))
 }
 
 pub fn parse<I>(args: I) -> Result<Command, String>
@@ -70,36 +42,67 @@ where
             .map_err(|_| "arguments must be valid UTF-8".to_string())?;
 
         if !positional_only {
-            match arg.as_str() {
-                "-h" | "--help" => return Ok(Command::Help),
-                "-V" | "--version" => return Ok(Command::Version),
-                "-n" | "--dry-run" => {
-                    dry_run = true;
-                    continue;
-                }
-                "--" => {
-                    positional_only = true;
-                    continue;
-                }
-                "--timeout" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "option '--timeout' requires a value".to_string())?
-                        .into_string()
-                        .map_err(|_| "arguments must be valid UTF-8".to_string())?;
-                    timeout = parse_timeout(&value)?;
-                    continue;
-                }
-                _ => {}
-            }
-
-            if let Some(value) = arg.strip_prefix("--timeout=") {
-                timeout = parse_timeout(value)?;
+            if arg == "--" {
+                positional_only = true;
                 continue;
             }
 
-            if arg.starts_with('-') && arg != "-" {
-                return Err(format!("unknown option '{arg}'"));
+            let parsed_flag = if let Some(long_arg) = arg.strip_prefix("--") {
+                let (long, inline) = match long_arg.split_once('=') {
+                    Some((long, value)) => (long, Some(value)),
+                    None => (long_arg, None),
+                };
+                let flag = FLAGS
+                    .iter()
+                    .find(|flag| flag.long == long)
+                    .ok_or_else(|| format!("unknown option '{arg}'"))?;
+                Some((flag, inline))
+            } else if arg.starts_with('-') && arg != "-" {
+                let tail = arg.strip_prefix('-').expect("argument starts with '-'");
+                let mut chars = tail.chars();
+                let Some(short) = chars.next() else {
+                    return Err(format!("unknown option '{arg}'"));
+                };
+                if chars.next().is_some() {
+                    return Err(format!("unknown option '{arg}'"));
+                }
+                let flag = FLAGS
+                    .iter()
+                    .find(|flag| flag.short == Some(short))
+                    .ok_or_else(|| format!("unknown option '{arg}'"))?;
+                Some((flag, None))
+            } else {
+                None
+            };
+
+            if let Some((flag, inline)) = parsed_flag {
+                let value = if flag.value.is_some() {
+                    Some(match inline {
+                        Some(value) => value.to_string(),
+                        None => args
+                            .next()
+                            .ok_or_else(|| format!("option '--{}' requires a value", flag.long))?
+                            .into_string()
+                            .map_err(|_| "arguments must be valid UTF-8".to_string())?,
+                    })
+                } else {
+                    if inline.is_some() {
+                        return Err(format!("option '--{}' does not take a value", flag.long));
+                    }
+                    None
+                };
+
+                match flag.id {
+                    FlagId::DryRun => dry_run = true,
+                    FlagId::Timeout => {
+                        let value = value
+                            .ok_or_else(|| "option '--timeout' requires a value".to_string())?;
+                        timeout = parse_timeout(&value)?;
+                    }
+                    FlagId::Help => return Ok(Command::Help),
+                    FlagId::Version => return Ok(Command::Version),
+                }
+                continue;
             }
         }
 
@@ -202,6 +205,9 @@ mod tests {
         assert!(parse_args(&["--timeout"]).is_err());
         assert!(parse_args(&["--timeout", "nope", "3000"]).is_err());
         assert!(parse_args(&["--timeout", "3601", "3000"]).is_err());
+        assert!(parse_args(&["-x", "3000"]).is_err());
+        assert!(parse_args(&["-nV", "3000"]).is_err());
+        assert!(parse_args(&["--dry-run=1", "3000"]).is_err());
     }
 
     #[test]

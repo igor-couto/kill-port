@@ -2,6 +2,7 @@
 #   __VERSION__  crate version, without the leading "v" (for example 0.1.0)
 #   __ARCH__     RPM architecture (x86_64 or aarch64)
 #   __BINARY__   container path to the binary being packaged
+#   __MANPAGE__  container path to the gzipped man page
 name: killport
 arch: __ARCH__
 platform: linux
@@ -24,5 +25,21 @@ contents:
       mode: 0755
   - src: /work/LICENSE
     dst: /usr/share/licenses/killport/LICENSE
+    file_info:
+      mode: 0644
+  - src: __MANPAGE__
+    dst: /usr/share/man/man1/killport.1.gz
+    file_info:
+      mode: 0644
+  - src: /work/completions/killport.bash
+    dst: /usr/share/bash-completion/completions/killport
+    file_info:
+      mode: 0644
+  - src: /work/completions/_killport
+    dst: /usr/share/zsh/site-functions/_killport
+    file_info:
+      mode: 0644
+  - src: /work/completions/killport.fish
+    dst: /usr/share/fish/vendor_completions.d/killport.fish
     file_info:
       mode: 0644
