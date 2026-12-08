@@ -262,6 +262,8 @@ info ""
 info "Installed killport $version to $bin_dir/killport"
 if [ -f "$prefix/share/man/man1/killport.1" ]; then
     info "Man page: $prefix/share/man/man1/killport.1"
+    info "Read it with: man killport"
+    info "  if man cannot find it: MANPATH=\"$prefix/share/man:\$MANPATH\" man killport"
 fi
 if [ -f "$prefix/share/bash-completion/completions/killport" ]; then
     info "Completions: $prefix/share/bash-completion, $prefix/share/zsh, $prefix/share/fish"

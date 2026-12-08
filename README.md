@@ -186,6 +186,16 @@ $ curl -fsSL https://igor-couto.github.io/kill-port/install.sh | sh -s -- --dry-
 The script also lives in [`scripts/install.sh`](scripts/install.sh) if you want
 to read it before running.
 
+With the default `~/.local` prefix, man-db does not search that tree by default,
+so read the installed page with:
+
+```console
+$ MANPATH="$HOME/.local/share/man:$MANPATH" man killport
+```
+
+Installing with `--prefix /usr/local` (for example via `sudo`) makes
+`man killport` work without `MANPATH` changes.
+
 ### Prebuilt binaries
 
 [Releases](https://github.com/igor-couto/kill-port/releases) ship ready-to-run
