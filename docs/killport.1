@@ -162,6 +162,19 @@ Suppress output on success:
 killport \-\-quiet 3000
 .fi
 .RE
+.SH DIAGNOSTICS
+When a port is held by a forwarding process,
+.B killport
+prints a hint in addition to the process name.
+On Windows, listeners owned by WSL relays or Docker are called out, and a port
+with no listener that falls inside an excluded port range is reported together
+with the
+.B netsh
+command that shows the reservation.
+On Linux, a listener that belongs to a systemd unit gets the matching
+.B systemctl
+command; PID 1 and container proxy processes are called out as well.
+Hints are advisory and do not change the exit status.
 .SH "PLATFORM NOTES"
 On Linux,
 .B killport

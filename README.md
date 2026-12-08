@@ -78,6 +78,7 @@ $ killport --json --dry-run 3000
       ]
     }
   ],
+  "hints": [],
   "skipped": [],
   "stops": [],
   "free_ports": [],
@@ -136,6 +137,27 @@ terminates anything.
   alone and the command reports failure for that port.
 - Before signalling a process, `killport` re-checks its kernel start time, so a
   PID that was reused between discovery and termination is never killed.
+
+## Diagnostics
+
+`killport` prints an advisory `hint:` when a port is stuck for a reason that a
+process list does not explain:
+
+- **Windows excluded port ranges.** A port inside a range reserved by Hyper-V,
+  WSL, or another component has no listener but usually cannot be bound; bind
+  returns "access denied". The hint names the range and the `netsh` command that
+  shows it.
+- **Forwarded ports.** Listeners owned by `wslrelay.exe`, `wslhost.exe`, or
+  Docker's forwarding processes get a hint to stop the workload (or run
+  `killport` inside the WSL distribution) instead of killing the forwarder.
+  `svchost.exe` listeners are identified as Windows services.
+- **systemd and containers (Linux).** A listener in a systemd unit's cgroup gets
+  the matching `systemctl stop` command; PID 1 (socket activation) and container
+  proxy processes get container/systemd hints.
+
+Hints are advisory: they appear on standard output as `hint:` lines and in the
+`hints` array of kill and dry-run `--json` output, and they never change the
+exit code.
 - Linux hides file descriptors of other users' processes unless you have
   elevated privileges. If a requested port is in use but the owner cannot be
   inspected, the command fails rather than claiming the port is free. `--list`

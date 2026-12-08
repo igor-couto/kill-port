@@ -39,16 +39,16 @@ pub enum TerminationError {
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    all_listeners, force_terminate, is_system_pid, listeners, terminate,
-    SUPPORTS_GRACEFUL_TERMINATION,
+    all_listeners, excluded_tcp_ranges, force_terminate, hints, is_system_pid, listeners,
+    terminate, SUPPORTS_GRACEFUL_TERMINATION,
 };
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    all_listeners, force_terminate, is_system_pid, listeners, terminate,
-    SUPPORTS_GRACEFUL_TERMINATION,
+    all_listeners, excluded_tcp_ranges, force_terminate, hints, is_system_pid, listeners,
+    terminate, SUPPORTS_GRACEFUL_TERMINATION,
 };
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]

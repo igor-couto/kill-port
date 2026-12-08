@@ -7,6 +7,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
+use std::process::Command;
 use std::ptr::null_mut;
 use std::slice;
 
@@ -346,6 +347,89 @@ pub fn is_system_pid(pid: u32) -> bool {
     pid <= 4
 }
 
+pub fn hints(listener: &Listener) -> Vec<String> {
+    match forwarding_hint(listener.name()) {
+        Some(hint) => vec![hint.to_string()],
+        None => Vec::new(),
+    }
+}
+
+fn forwarding_hint(name: &str) -> Option<&'static str> {
+    const WSL: &[&str] = &["wslrelay.exe", "wslhost.exe", "wslservice.exe"];
+    const DOCKER: &[&str] = &[
+        "com.docker.backend",
+        "com.docker.backend.exe",
+        "dockerd.exe",
+        "docker-proxy.exe",
+        "vpnkit.exe",
+    ];
+
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+
+    if WSL.contains(&name) {
+        Some(
+            "this port is forwarded by WSL; run killport inside the WSL distribution, or stop \
+             the application there",
+        )
+    } else if DOCKER.contains(&name) {
+        Some(
+            "this port is published by Docker; stop the container or compose stack instead of \
+             the forwarding process",
+        )
+    } else if name == "svchost.exe" {
+        Some("this port is held by a Windows service; stop the service instead of its host process")
+    } else {
+        None
+    }
+}
+
+pub fn excluded_tcp_ranges() -> Vec<(u16, u16)> {
+    let mut ranges = Vec::new();
+    for family in ["ipv4", "ipv6"] {
+        ranges.extend(excluded_ranges_for(family));
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    ranges
+}
+
+fn excluded_ranges_for(family: &str) -> Vec<(u16, u16)> {
+    let Ok(output) = Command::new("netsh")
+        .args([
+            "interface",
+            family,
+            "show",
+            "excludedportrange",
+            "protocol=tcp",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    parse_excluded_ranges(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_excluded_ranges(output: &str) -> Vec<(u16, u16)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let start = fields.next()?.parse::<u16>().ok()?;
+            let end = fields.next()?.parse::<u16>().ok()?;
+            if start > end {
+                return None;
+            }
+            Some((start, end))
+        })
+        .collect()
+}
+
 pub fn terminate(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
     let process = open_for_termination(pid, start_time.is_some())?;
 
@@ -498,5 +582,34 @@ mod tests {
             terminate(pid, Some(0)),
             Err(TerminationError::IdentityChanged)
         ));
+    }
+
+    #[test]
+    fn parses_excluded_port_ranges() {
+        let output = "\
+Protocol tcp Port Exclusion Ranges
+
+Start Port    End Port
+----------    --------
+      5000        5009
+     50000       50059     *
+
+* - Administered port exclusions.
+";
+
+        assert_eq!(
+            parse_excluded_ranges(output),
+            vec![(5000, 5009), (50000, 50059)]
+        );
+        assert!(parse_excluded_ranges("Protocol tcp Port Exclusion Ranges").is_empty());
+    }
+
+    #[test]
+    fn recognizes_forwarding_processes() {
+        assert!(forwarding_hint("wslrelay.exe").is_some());
+        assert!(forwarding_hint("WSLHost.EXE").is_some());
+        assert!(forwarding_hint("com.docker.backend").is_some());
+        assert!(forwarding_hint("svchost.exe").is_some());
+        assert!(forwarding_hint("node.exe").is_none());
     }
 }

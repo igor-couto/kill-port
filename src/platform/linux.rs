@@ -224,6 +224,67 @@ pub fn is_system_pid(pid: u32) -> bool {
     pid <= 1
 }
 
+pub fn excluded_tcp_ranges() -> Vec<(u16, u16)> {
+    Vec::new()
+}
+
+pub fn hints(listener: &Listener) -> Vec<String> {
+    let name = listener.name().to_ascii_lowercase();
+
+    if is_container_proxy(&name) {
+        return vec![
+            "this port is published by a container runtime; stop the container or compose \
+             stack instead of the proxy process"
+                .to_string(),
+        ];
+    }
+
+    if listener.pid == 1 {
+        return vec![
+            "PID 1 holds this port; it is usually a systemd socket unit. Find it with \
+             `systemctl list-sockets` instead of killing PID 1"
+                .to_string(),
+        ];
+    }
+
+    match systemd_unit(listener.pid) {
+        Some((unit, user)) => vec![format!(
+            "this port is managed by systemd unit {unit}; stop it with `systemctl {}stop {unit}`",
+            if user { "--user " } else { "" }
+        )],
+        None => Vec::new(),
+    }
+}
+
+fn is_container_proxy(name: &str) -> bool {
+    matches!(
+        name,
+        "docker-proxy" | "containerd-shim" | "rootlesskit" | "podman" | "conmon"
+    )
+}
+
+fn systemd_unit(pid: u32) -> Option<(String, bool)> {
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    parse_systemd_unit(&cgroup)
+}
+
+fn parse_systemd_unit(cgroup: &str) -> Option<(String, bool)> {
+    for line in cgroup.lines() {
+        let Some(path) = line.splitn(3, ':').nth(2) else {
+            continue;
+        };
+
+        for component in path.rsplit('/') {
+            if component.ends_with(".service") || component.ends_with(".socket") {
+                let user = path.contains("/user.slice/") || path.contains("user@");
+                return Some((component.to_string(), user));
+            }
+        }
+    }
+
+    None
+}
+
 pub fn terminate(pid: u32, start_time: Option<u64>) -> Result<(), TerminationError> {
     verify_identity(pid, start_time)?;
     send_signal(pid, SIGTERM).map_err(map_signal_error)
@@ -420,5 +481,35 @@ mod tests {
             verify_identity(u32::MAX, Some(1)),
             Err(TerminationError::NotFound)
         ));
+    }
+
+    #[test]
+    fn parses_systemd_units() {
+        assert_eq!(
+            parse_systemd_unit("0::/system.slice/nginx.service\n"),
+            Some(("nginx.service".to_string(), false))
+        );
+        assert_eq!(
+            parse_systemd_unit("1:name=systemd:/system.slice/ssh.service\n"),
+            Some(("ssh.service".to_string(), false))
+        );
+        assert_eq!(
+            parse_systemd_unit(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/dev.service\n"
+            ),
+            Some(("dev.service".to_string(), true))
+        );
+        assert_eq!(
+            parse_systemd_unit("0::/system.slice/thing.socket\n"),
+            Some(("thing.socket".to_string(), false))
+        );
+        assert_eq!(parse_systemd_unit("0::/init.scope\n"), None);
+    }
+
+    #[test]
+    fn recognizes_container_proxies() {
+        assert!(is_container_proxy("docker-proxy"));
+        assert!(is_container_proxy("containerd-shim"));
+        assert!(!is_container_proxy("nginx"));
     }
 }

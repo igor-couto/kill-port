@@ -88,6 +88,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &[],
+                        hints: &[],
                         skipped: &[],
                         stops: &[],
                         free: &BTreeSet::new(),
@@ -105,6 +106,11 @@ fn execute_kill(options: &Options) -> u8 {
 
     let busy = held_ports(&listeners);
     let free: BTreeSet<u16> = requested.difference(&busy).copied().collect();
+    let hints = if options.quiet {
+        Vec::new()
+    } else {
+        collect_hints(&listeners, &free)
+    };
 
     if listeners.is_empty() {
         if options.json {
@@ -114,6 +120,7 @@ fn execute_kill(options: &Options) -> u8 {
                     mode: "kill",
                     requested,
                     listeners: &listeners,
+                    hints: &hints,
                     skipped: &[],
                     stops: &[],
                     free: requested,
@@ -124,6 +131,7 @@ fn execute_kill(options: &Options) -> u8 {
             );
         } else if !options.quiet {
             println!("{}", already_free_message(requested));
+            print_hints(&hints);
         }
         return 0;
     }
@@ -136,6 +144,7 @@ fn execute_kill(options: &Options) -> u8 {
         for listener in &listeners {
             println!("{}", listener_line(listener));
         }
+        print_hints(&hints);
     }
 
     if options.dry_run {
@@ -146,6 +155,7 @@ fn execute_kill(options: &Options) -> u8 {
                     mode: "dry_run",
                     requested,
                     listeners: &listeners,
+                    hints: &hints,
                     skipped: &[],
                     stops: &[],
                     free: &free,
@@ -172,6 +182,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        hints: &hints,
                         skipped: &[],
                         stops: &[],
                         free: &free,
@@ -318,6 +329,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        hints: &hints,
                         skipped: &skipped,
                         stops: &stops,
                         free: requested,
@@ -349,6 +361,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        hints: &hints,
                         skipped: &skipped,
                         stops: &stops,
                         free: &free,
@@ -396,6 +409,7 @@ fn execute_kill(options: &Options) -> u8 {
                         mode: "kill",
                         requested,
                         listeners: &listeners,
+                        hints: &hints,
                         skipped: &skipped,
                         stops: &stops,
                         free: &BTreeSet::new(),
@@ -533,6 +547,67 @@ fn held_by_protected(
 
 fn held_ports(listeners: &[Listener]) -> BTreeSet<u16> {
     listeners.iter().flat_map(Listener::ports).collect()
+}
+
+fn collect_hints(listeners: &[Listener], free: &BTreeSet<u16>) -> Vec<String> {
+    let mut hints = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for listener in listeners {
+        for hint in platform::hints(listener) {
+            if seen.insert(hint.clone()) {
+                hints.push(hint);
+            }
+        }
+    }
+
+    if !free.is_empty() {
+        for (start, end) in platform::excluded_tcp_ranges() {
+            let affected: BTreeSet<u16> = free.range(start..=end).copied().collect();
+            if affected.is_empty() {
+                continue;
+            }
+
+            let hint = excluded_hint(&affected, start, end);
+            if seen.insert(hint.clone()) {
+                hints.push(hint);
+            }
+        }
+    }
+
+    hints
+}
+
+fn excluded_hint(ports: &BTreeSet<u16>, start: u16, end: u16) -> String {
+    let range = if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    };
+    let (subject, verb) = if ports.len() == 1 {
+        (
+            format!(
+                "TCP port {}",
+                ports.iter().next().expect("port set is not empty")
+            ),
+            "is",
+        )
+    } else {
+        (format!("TCP ports {}", format_ports(ports)), "are")
+    };
+
+    format!(
+        "{subject} {verb} not held by any process, but Windows has excluded the port range \
+         {range}; binding usually fails with \"access denied\" until the reservation is \
+         removed (often Hyper-V or WSL). Inspect with \
+         `netsh int ipv4 show excludedportrange protocol=tcp` (or ipv6)"
+    )
+}
+
+fn print_hints(hints: &[String]) {
+    for hint in hints {
+        println!("hint: {hint}");
+    }
 }
 
 fn format_ports(ports: &BTreeSet<u16>) -> String {
@@ -717,6 +792,7 @@ struct Report<'a> {
     mode: &'static str,
     requested: &'a BTreeSet<u16>,
     listeners: &'a [Listener],
+    hints: &'a [String],
     skipped: &'a [SkippedTarget],
     stops: &'a [StopResult],
     free: &'a BTreeSet<u16>,
@@ -731,6 +807,7 @@ fn report_value(report: &Report<'_>) -> Value {
         ("mode", Value::String(report.mode.to_string())),
         ("requested_ports", ports_value(report.requested)),
         ("listeners", listeners_value(report.listeners)),
+        ("hints", hints_value(report.hints)),
         ("skipped", skipped_value(report.skipped)),
         ("stops", stops_value(report.stops)),
         ("free_ports", ports_value(report.free)),
@@ -828,6 +905,15 @@ fn skipped_value(skipped: &[SkippedTarget]) -> Value {
                     ("reason", Value::String(target.reason.to_string())),
                 ])
             })
+            .collect(),
+    )
+}
+
+fn hints_value(hints: &[String]) -> Value {
+    Value::Array(
+        hints
+            .iter()
+            .map(|hint| Value::String(hint.clone()))
             .collect(),
     )
 }
@@ -943,6 +1029,17 @@ mod tests {
     }
 
     #[test]
+    fn formats_excluded_range_hints() {
+        let hint = excluded_hint(&ports(&[5000, 5001]), 5000, 5009);
+        assert!(hint.contains("TCP ports 5000, 5001 are not held"), "{hint}");
+        assert!(hint.contains("range 5000-5009"), "{hint}");
+
+        let hint = excluded_hint(&ports(&[5357]), 5357, 5357);
+        assert!(hint.contains("TCP port 5357 is not held"), "{hint}");
+        assert!(hint.contains("range 5357"), "{hint}");
+    }
+
+    #[test]
     fn builds_a_kill_report() {
         let listeners = vec![listener(7, Some("node"), "127.0.0.1:3000")];
         let stops = vec![StopResult {
@@ -957,10 +1054,12 @@ mod tests {
             name: "system".to_string(),
             reason: "it is a critical system process",
         }];
+        let hints = vec!["this port is held by a Windows service".to_string()];
         let value = report_value(&Report {
             mode: "kill",
             requested: &requested,
             listeners: &listeners,
+            hints: &hints,
             skipped: &skipped,
             stops: &stops,
             free: &requested,
@@ -974,5 +1073,6 @@ mod tests {
         assert!(rendered.contains("\"pid\": 7"));
         assert!(rendered.contains("\"result\": \"stopped\""));
         assert!(rendered.contains("\"reason\": \"it is a critical system process\""));
+        assert!(rendered.contains("\"hints\": ["));
     }
 }
